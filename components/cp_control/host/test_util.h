@@ -53,6 +53,11 @@ static inline int test_summary(const char *name)
     return g_failures == 0 ? 0 : 1;
 }
 
+static inline float fabsf_local(float v)
+{
+    return v < 0.0f ? -v : v;
+}
+
 /* Deterministic PRNG for property tests. */
 static inline uint32_t test_rand(uint32_t *state)
 {

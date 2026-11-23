@@ -27,7 +27,7 @@ target_link_libraries(cp_frame_dump PRIVATE cp_proto)
 enable_testing()
 add_test(NAME test_cp_proto COMMAND test_cp_proto)
 
-# cp_frame_dump golden cross-check (docs/protocol.md section 3).
+# cp_frame_dump golden cross-check (docs/protocol.md section 4).
 add_test(NAME cp_frame_dump_golden
     COMMAND ${CMAKE_COMMAND}
         -DDUMP=$<TARGET_FILE:cp_frame_dump>

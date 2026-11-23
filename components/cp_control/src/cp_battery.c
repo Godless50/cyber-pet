@@ -105,12 +105,12 @@ uint32_t cp_batt_pin_to_batt_mv(const cp_batt_config_t *cfg, uint32_t pin_mv)
     return (uint32_t)s;
 }
 
-static void trip_cutoff(cp_batt_t *b, uint32_t now_ms, cp_evq_t *evq)
+static void trip_cutoff(cp_batt_t *b, uint32_t now_ms, cp_evq_t *evq, uint32_t report_mv)
 {
     if (!b->cutoff) {
         b->cutoff = true;
         persist_reset(&b->p_recover);
-        cp_evq_push(evq, now_ms, b->cfg.evt_cutoff, (int32_t)cp_batt_mv(b));
+        cp_evq_push(evq, now_ms, b->cfg.evt_cutoff, (int32_t)report_mv);
     }
 }
 
@@ -149,16 +149,17 @@ void cp_batt_update(cp_batt_t *b, uint32_t now_ms, uint32_t pin_mv, int16_t appl
 
     float f = b->filt_mv;
 
-    /* Absent detection (not load gated: no pack means no load). */
+    /* Absent detection on the unfiltered value (fast: the ESC loses power with the pack), the
+     * persistence time is the glitch filter. Not load gated: no pack means no load. */
     if (!b->absent) {
-        if (persist(&b->p_absent, f < (float)c->absent_mv, now_ms, c->absent_persist_ms)) {
+        if (persist(&b->p_absent, mv < (float)c->absent_mv, now_ms, c->absent_persist_ms)) {
             b->absent = true;
             persist_reset(&b->p_present);
             if (c->absent_policy == CP_BATT_ABSENT_CUTOFF) {
-                trip_cutoff(b, now_ms, evq);
+                trip_cutoff(b, now_ms, evq, (uint32_t)mv); /* instantaneous: shows "absent" */
             }
         }
-    } else if (persist(&b->p_present, f > (float)c->absent_mv + (float)c->absent_hyst_mv, now_ms,
+    } else if (persist(&b->p_present, mv > (float)c->absent_mv + (float)c->absent_hyst_mv, now_ms,
                        c->absent_persist_ms)) {
         b->absent = false;
         persist_reset(&b->p_absent);
@@ -192,7 +193,7 @@ void cp_batt_update(cp_batt_t *b, uint32_t now_ms, uint32_t pin_mv, int16_t appl
         bool load_trip = c->load_cutoff_mv > 0u &&
                          persist(&b->p_load_cut, f < (float)c->load_cutoff_mv, now_ms, c->persist_ms);
         if (quiet_trip || load_trip) {
-            trip_cutoff(b, now_ms, evq);
+            trip_cutoff(b, now_ms, evq, cp_batt_mv(b));
         }
     } else if (persist(&b->p_recover, throttle_neutral && f > (float)c->recover_mv, now_ms, c->persist_ms)) {
         b->cutoff = false;

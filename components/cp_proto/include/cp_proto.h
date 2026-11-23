@@ -238,6 +238,16 @@ void cp_parser_init(cp_parser_t *p);
  */
 bool cp_parser_feed(cp_parser_t *p, const uint8_t *data, size_t len, size_t *consumed, cp_frame_t *out);
 
+/*
+ * Inter-byte timeout handling. Senders transmit a frame contiguously, so when the line has been idle for
+ * longer than CP_PARSER_IDLE_TIMEOUT_MS while the parser still holds a partial candidate, that candidate
+ * is garbage (e.g. a false AA 55 header with a large LEN that would otherwise swallow up to 262 following
+ * bytes and hide valid heartbeats). Call this repeatedly until it returns false: each true return delivers
+ * a valid frame recovered from the buffered bytes; when it returns false the parser buffer is empty.
+ */
+#define CP_PARSER_IDLE_TIMEOUT_MS 5u
+bool cp_parser_flush(cp_parser_t *p, cp_frame_t *out);
+
 /* ---- Payload codecs ----
  * encode: writes exactly CP_LEN_<NAME> bytes to out (caller guarantees capacity), returns that size.
  * decode: returns false when len != CP_LEN_<NAME> or a pointer is NULL; performs no range validation.

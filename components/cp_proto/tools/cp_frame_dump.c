@@ -1,7 +1,7 @@
 /*
  * cp_frame_dump: reads lines of hex bytes from stdin, feeds each line through a fresh parser and prints
  * "OK <TYPE> <SEQ> <LEN> <PAYLOADHEX>" per valid frame, or "ERR" when a line yields none.
- * Contract: docs/protocol.md section 3. Empty (whitespace-only) lines are ignored. Exit code 0.
+ * Contract: docs/protocol.md section 4. Empty (whitespace-only) lines are ignored. Exit code 0.
  */
 #include <stdio.h>
 

@@ -174,6 +174,23 @@ bool cp_parser_feed(cp_parser_t *p, const uint8_t *data, size_t len, size_t *con
 
 /* ---- little-endian helpers ---- */
 
+bool cp_parser_flush(cp_parser_t *p, cp_frame_t *out)
+{
+    if (p == NULL || out == NULL) {
+        return false;
+    }
+    for (;;) {
+        if (parser_resolve(p, out)) {
+            return true;
+        }
+        if (p->fill == 0u) {
+            return false;
+        }
+        /* The pending candidate is stale: discard its first sync byte and rescan the rest. */
+        parser_drop(p, 1u);
+    }
+}
+
 static void put_u16(uint8_t *o, uint16_t v)
 {
     o[0] = (uint8_t)(v & 0xFFu);

@@ -838,6 +838,46 @@ static void test_fuzz(void)
     free(expect.d);
 }
 
+static void test_parser_flush(void)
+{
+    static const uint8_t hdr[5] = {0xAA, 0x55, 0x01, 0x00, 0xFF};
+    const uint8_t p1[4] = {1, 1, 1, 1}, p2[4] = {2, 2, 2, 2};
+    uint8_t s[64], f1[32], f2[32];
+    size_t n1 = mk(f1, 0x01, 10, p1, 4), n2 = mk(f2, 0x01, 11, p2, 4), used;
+    cp_parser_t p;
+    cp_frame_t f;
+
+    /* empty parser: nothing to flush */
+    cp_parser_init(&p);
+    CHECK(!cp_parser_flush(&p, &f));
+    CHECK(!cp_parser_flush(NULL, &f));
+    CHECK(!cp_parser_flush(&p, NULL));
+
+    /* false header with LEN=255 hides two valid frames until the idle flush */
+    memcpy(s, hdr, 5);
+    memcpy(s + 5, f1, n1);
+    memcpy(s + 5 + n1, f2, n2);
+    CHECK(!cp_parser_feed(&p, s, 5 + n1 + n2, &used, &f));
+    CHECK_EQ(used, 5 + n1 + n2);
+    CHECK_EQ(p.frames_ok, 0);
+    CHECK(cp_parser_flush(&p, &f));
+    CHECK(frame_is(&f, 1, 10, p1, 4));
+    CHECK(cp_parser_flush(&p, &f));
+    CHECK(frame_is(&f, 1, 11, p2, 4));
+    CHECK(!cp_parser_flush(&p, &f));
+    CHECK_EQ(p.fill, 0);
+    CHECK_EQ(p.frames_ok, 2);
+    CHECK_EQ(p.dropped_bytes, 5);
+
+    /* truncated valid frame is discarded, parser is clean for the next frame */
+    CHECK(!cp_parser_feed(&p, f1, n1 - 2, &used, &f));
+    CHECK(!cp_parser_flush(&p, &f));
+    CHECK_EQ(p.fill, 0);
+    CHECK(cp_parser_feed(&p, f2, n2, &used, &f));
+    CHECK(frame_is(&f, 1, 11, p2, 4));
+    CHECK_EQ(p.frames_ok, 3);
+}
+
 int main(void)
 {
     test_crc();
@@ -848,6 +888,7 @@ int main(void)
     test_frame_encode();
     test_parser_basic();
     test_parser_pending();
+    test_parser_flush();
     test_bitflips();
     test_fuzz();
     printf("%lu checks, %lu failed\n", g_checks, g_fail);

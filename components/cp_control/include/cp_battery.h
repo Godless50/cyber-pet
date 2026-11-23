@@ -15,10 +15,10 @@
  *   - load gating (load_gated = true for the drive battery): warn/cutoff/recover conditions are only
  *     evaluated while |applied throttle| < quiet_throttle_permille has lasted settle_ms. Voltage sag
  *     under load therefore cannot trip the thresholds (spec 5.4).
- *   - absent: filtered < absent_mv for absent_persist_ms. Policy CP_BATT_ABSENT_CUTOFF also sets the
+ *   - absent: UNFILTERED value < absent_mv for absent_persist_ms (fast reaction). Policy CP_BATT_ABSENT_CUTOFF also sets the
  *     cutoff (latched like a normal cutoff, with the event); CP_BATT_ABSENT_IGNORE only reports it
  *     (e.g. the divider is not wired yet, or the board runs from USB on the bench).
- *     Present again when filtered > absent_mv + absent_hyst_mv for absent_persist_ms.
+ *     Present again when the unfiltered value > absent_mv + absent_hyst_mv for absent_persist_ms.
  */
 #ifndef CP_BATTERY_H
 #define CP_BATTERY_H

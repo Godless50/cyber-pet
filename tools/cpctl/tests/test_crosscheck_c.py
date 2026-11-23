@@ -1,6 +1,6 @@
 """Cross-check against the C implementation (components/cp_proto) through the cp_frame_dump tool.
 
-Contract: docs/protocol.md section 3. The binary is located through the environment variable CP_FRAME_DUMP or in
+Contract: docs/protocol.md section 4. The binary is located through the environment variable CP_FRAME_DUMP or in
 common build directories; the test is skipped (with the searched locations) when it is absent."""
 
 import glob

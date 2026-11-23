@@ -20,6 +20,10 @@ and every firmware. `CP_PROTO_VERSION = 1`.
 - Parser resynchronisation: on CRC failure the parser must rescan starting from the byte after the
   failed frame's first sync byte (no bytes inside a corrupt frame may be silently skipped as a whole),
   so a valid frame that begins inside garbage is still found. Boot ROM text on the same wire is garbage.
+- Inter-byte timeout: a sender transmits each frame contiguously. A receiver that holds a partial candidate
+  while the line has been idle for more than 5 ms must discard that candidate byte by byte and rescan
+  (`cp_parser_flush`). Without this a false `AA 55` header with a large LEN would swallow up to 262 following
+  bytes; on the PC->S3 direction (about 110 bytes/s) that hides heartbeats for seconds and causes a false ESTOP.
 - A frame whose LEN does not match the fixed payload size of its TYPE is answered with
   NACK(BAD_LENGTH) by the S3 and never executed. Unknown TYPE -> NACK(UNKNOWN_TYPE).
 
@@ -153,7 +157,7 @@ Immediate: throttle to neutral without ramp, pending motion cancelled, steering 
 | 1 | u8 | fw_major |
 | 2 | u8 | fw_minor |
 | 3 | u8 | fw_patch |
-| 4 | u32 | git_sha_short (first 4 bytes of the commit hash, big-endian as u32 hex prefix; 0 if unknown) |
+| 4 | u32 | git_sha_short: numeric value whose `%08x` rendering equals the first 8 hex digits of the commit hash (sent little-endian like every other field; 0 if unknown) |
 | 8 | u16 | throttle_limit_permille (current) |
 | 10 | u8 | reset_reason |
 | 11 | u8 | board_role (1 = S3 spine) |
@@ -170,7 +174,20 @@ Payload: UTF-8 text without terminator, at most 255 bytes, one log line per fram
 reason: 1 BAD_LENGTH, 2 BAD_VALUE, 3 UNKNOWN_TYPE, 4 UNSUPPORTED, 5 NOT_READY (ESC not armed / steering
 not calibrated for a steering request), 6 INHIBITED (ESTOP, FAULT or battery cutoff), 7 BUSY (calibration running).
 
-## 3. Host cross-check tool contract
+## 3. Behaviour rules
+
+- SEQ is one counter per sender per link, shared by all frame types; it restarts at 0 after a reboot.
+- The S3 sends EVENT BOOT and INFO unprompted once after start-up, on every link.
+- ESTOP is left automatically when heartbeats resume (state returns to IDLE, EVENT HEARTBEAT_RESTORED);
+  the interrupted motion is never resumed.
+- STOP is always executed and ACKed, in every state including ESTOP and FAULT.
+- MOTION_CMD with `steer_permille != 0` while steering is not calibrated -> NACK(NOT_READY), nothing executed.
+  `steer_permille == 0` is not a steering request and is accepted.
+- ESC neutral is 1500 us in telemetry whenever the motor is commanded to stop.
+- Steering calibration is ACKed when it starts; completion is reported by EVENT STEER_CALIB_DONE /
+  STEER_CALIB_FAILED and the telemetry flags.
+
+## 4. Host cross-check tool contract
 
 `cp_frame_dump` (built from `components/cp_proto/tools/cp_frame_dump.c` by the host CMake build) reads
 lines of hex bytes (any amount of whitespace, case-insensitive) from stdin; each line is fed through a fresh
