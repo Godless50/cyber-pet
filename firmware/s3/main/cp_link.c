@@ -21,6 +21,7 @@
 #define TX_TASK_PRIO 10
 #define LINK_TASK_CORE 0
 #define RX_READ_TIMEOUT_MS 1   /* short, so the 5 ms idle flush is measured with ~1 ms granularity */
+#define RX_MAX_BUSY_US 10000   /* under a flood, block for a tick at least this often (IDLE / TWDT) */
 #define UART_RX_BUF 4096
 #define UART_TX_BUF 4096
 #define UART_EVT_QUEUE 32
@@ -171,10 +172,11 @@ static const cp_link_ops_t s_usj_ops = {usj_start, usj_read, usj_write};
 
 /* ---------------- RX task ---------------- */
 
-static void dispatch(cp_link_t *l, const cp_frame_t *f)
+static void dispatch(cp_link_t *l, const cp_frame_t *f, int64_t rx_us)
 {
     static cp_rx_item_t item[CP_LINK_MAX]; /* one per RX task: large struct kept off the stack */
     item[l->id].link = l->id;
+    item[l->id].rx_ms = (uint32_t)((uint64_t)rx_us / 1000u);
     item[l->id].frame = *f;
     atomic_fetch_add(&l->st_rx_frames, 1u);
     if (xQueueSend(s_rx_queue, &item[l->id], 0) != pdTRUE) {
@@ -190,6 +192,7 @@ static void rx_task(void *arg)
     static cp_frame_t frame[CP_LINK_MAX];
     cp_frame_t *f = &frame[l->id];
     int64_t last_byte_us = esp_timer_get_time();
+    int64_t last_block_us = last_byte_us;
     uint32_t crc_seen = 0;
 
     cp_parser_init(&l->parser);
@@ -201,6 +204,12 @@ static void rx_task(void *arg)
             vTaskDelay(pdMS_TO_TICKS(10));
             continue;
         }
+        if (n == 0) {
+            last_block_us = t; /* the read waited its full timeout: lower priorities could run */
+        } else if (t - last_block_us > RX_MAX_BUSY_US) {
+            vTaskDelay(1); /* flood: give IDLE (and its task watchdog) a tick; the UART ring buffers */
+            last_block_us = esp_timer_get_time();
+        }
         if (n > 0) {
             last_byte_us = t;
             atomic_fetch_add(&l->st_rx_bytes, (unsigned)n);
@@ -209,7 +218,7 @@ static void rx_task(void *arg)
                 size_t used = 0;
                 bool got = cp_parser_feed(&l->parser, buf + off, (size_t)n - off, &used, f);
                 if (got) {
-                    dispatch(l, f);
+                    dispatch(l, f, t);
                 }
                 if (used == 0) {
                     break; /* parser made no progress: cannot happen per its contract, never spin */
@@ -220,7 +229,7 @@ static void rx_task(void *arg)
             /* docs/protocol.md section 1: inter-byte timeout, discard the stale candidate and rescan. */
             atomic_fetch_add(&l->st_flush, 1u);
             while (cp_parser_flush(&l->parser, f)) {
-                dispatch(l, f);
+                dispatch(l, f, last_byte_us); /* its bytes arrived before the idle gap */
             }
         }
         if (l->parser.crc_errors != crc_seen) {

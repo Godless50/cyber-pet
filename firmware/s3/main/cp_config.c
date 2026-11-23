@@ -20,9 +20,10 @@ void cp_config_build(cp_sup_config_t *cfg)
     t->decel_permille_per_s = CONFIG_CP_THROTTLE_DECEL_PERMILLE_PER_S;
     t->arming_ms = CONFIG_CP_ESC_ARMING_MS;
     t->dir_change_neutral_ms = CONFIG_CP_REVERSE_DIR_CHANGE_NEUTRAL_MS;
+    t->max_ramp_down_ms = CONFIG_CP_THROTTLE_MAX_RAMP_DOWN_MS;
 #if CONFIG_CP_REVERSE_DOUBLE_TAP
     t->reverse_mode = CP_REVERSE_DOUBLE_TAP;
-    t->dt_brake_permille = CONFIG_CP_REVERSE_DT_BRAKE_PERMILLE;
+    t->dt_brake_us = CONFIG_CP_REVERSE_DT_BRAKE_US;
     t->dt_brake_ms = CONFIG_CP_REVERSE_DT_BRAKE_MS;
     t->dt_neutral_ms = CONFIG_CP_REVERSE_DT_NEUTRAL_MS;
 #elif CONFIG_CP_REVERSE_DISABLED
@@ -50,6 +51,8 @@ void cp_config_build(cp_sup_config_t *cfg)
     s->cal_timeout_ms = CONFIG_CP_STEER_CAL_TIMEOUT_MS;
     s->stall_duty_permille = CONFIG_CP_STEER_STALL_DUTY_PERMILLE;
     s->stall_ms = CONFIG_CP_STEER_STALL_MS;
+    s->stall_low_ms = CONFIG_CP_STEER_STALL_LOW_MS;
+    s->drive_budget_ms = CONFIG_CP_STEER_DRIVE_BUDGET_MS;
 
     cp_batt_config_t *d = &cfg->drive_batt;
     d->r_top_ohm = CONFIG_CP_VBAT_DRIVE_R_TOP_OHM;
@@ -61,7 +64,8 @@ void cp_config_build(cp_sup_config_t *cfg)
     d->recover_mv = CONFIG_CP_VBAT_DRIVE_RECOVER_MV;
     d->load_cutoff_mv = CONFIG_CP_VBAT_DRIVE_LOAD_CUTOFF_MV;
     d->persist_ms = CONFIG_CP_VBAT_PERSIST_MS;
-    d->absent_mv = CONFIG_CP_VBAT_ABSENT_MV;
+    d->absent_mv = CONFIG_CP_VBAT_DRIVE_ABSENT_MV;
+    d->absent_persist_ms = CONFIG_CP_VBAT_DRIVE_ABSENT_PERSIST_MS;
     d->quiet_throttle_permille = CONFIG_CP_VBAT_QUIET_THROTTLE_PERMILLE;
     d->settle_ms = CONFIG_CP_VBAT_SETTLE_MS;
 #if CONFIG_CP_VBAT_DRIVE_ABSENT_IGNORE

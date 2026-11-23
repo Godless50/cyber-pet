@@ -35,6 +35,7 @@ extern "C" {
 
 typedef struct {
     uint8_t link;
+    uint32_t rx_ms;   /* esp_timer time (ms) when the frame's bytes were read: heartbeat watchdog time */
     cp_frame_t frame;
 } cp_rx_item_t;
 

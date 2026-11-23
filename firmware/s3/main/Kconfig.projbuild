@@ -112,6 +112,14 @@ menu "CyberPet S3"
             int "Deceleration ramp (faster), permille of the limit per second"
             range 1 60000
             default 4000
+        config CP_THROTTLE_MAX_RAMP_DOWN_MS
+            int "Maximum time of a ramp to neutral (e.g. MOTION_CMD expiry), ms"
+            range 0 2000
+            default 250
+            help
+                Upper bound from any throttle to exact neutral 1500 us. The deceleration rate is raised
+                if needed to meet it; it holds in real time even when the control loop was late.
+                0 = derived from the deceleration rate. STOP / ESTOP / cutoff are immediate anyway.
         config CP_ESC_SPAN_US
             int "Full ESC span from neutral 1500 us, us"
             range 100 500
@@ -137,11 +145,16 @@ menu "CyberPet S3"
             int "Minimum neutral dwell when the direction flips, ms (gearbox protection)"
             range 0 2000
             default 250
-        config CP_REVERSE_DT_BRAKE_PERMILLE
-            int "Double tap: brake pulse magnitude, permille of the limit"
+        config CP_REVERSE_DT_BRAKE_US
+            int "Double tap: brake pulse, us below neutral [NOT MEASURED]"
             depends on CP_REVERSE_DOUBLE_TAP
-            range 0 1000
-            default 300
+            range 0 500
+            default 150
+            help
+                The brake pulse goes in the REVERSE direction (pulse below 1500 us) while the car stands
+                or still rolls forward. It is NOT scaled by the runtime throttle limit (a small limit
+                must not hide it in the ESC deadband); it is bounded only by this option, by the
+                compile-time ceiling span and by the hard 1000..2000 us clamp.
         config CP_REVERSE_DT_BRAKE_MS
             int "Double tap: brake pulse duration, ms"
             depends on CP_REVERSE_DOUBLE_TAP
@@ -202,9 +215,17 @@ menu "CyberPet S3"
             range 50 1000
             default 250
         config CP_STEER_STALL_MS
-            int "Stall protection: time without movement, ms"
+            int "Stall protection: time without progress at duty >= threshold, ms"
             range 50 5000
             default 500
+        config CP_STEER_STALL_LOW_MS
+            int "Stall protection: time without progress at any smaller non-zero duty, ms"
+            range 50 10000
+            default 1500
+        config CP_STEER_DRIVE_BUDGET_MS
+            int "Stall protection: cumulative drive-without-progress budget, ms"
+            range 100 30000
+            default 3000
         config CP_STEER_STOP_BRAKE
             bool "Zero drive = brake (both inputs high) instead of coast (both low)"
             default n
@@ -282,8 +303,21 @@ menu "CyberPet S3"
             int "Threshold persistence time, ms"
             range 100 30000
             default 2000
+        config CP_VBAT_DRIVE_ABSENT_MV
+            int "Drive battery / ESC unpowered below, mV [NOT MEASURED]"
+            range 0 8000
+            default 4500
+            help
+                Near the voltage at which the ESC would brown out. Any dip below it for
+                CP_VBAT_DRIVE_ABSENT_PERSIST_MS disarms the ESC and forces a fresh neutral hold
+                (CONFIG_CP_ESC_ARMING_MS) once the voltage is back. The divider MUST be on the ESC side
+                of the power switch / fuse, otherwise the firmware cannot see the ESC lose power.
+        config CP_VBAT_DRIVE_ABSENT_PERSIST_MS
+            int "Drive battery / ESC unpowered: persistence, ms"
+            range 5 1000
+            default 50
         config CP_VBAT_ABSENT_MV
-            int "Below this the battery counts as not connected, mV"
+            int "Logic battery counts as not connected below, mV"
             range 0 5000
             default 2000
         choice CP_VBAT_DRIVE_ABSENT

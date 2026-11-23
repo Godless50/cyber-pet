@@ -19,8 +19,20 @@
  * motion; restoring the heartbeat returns to IDLE and never resumes it.
  *
  * Inhibits of the throttle (neutral immediately, active motion cancelled): ESTOP, FAULT, drive or
- * logic battery cutoff, calibration running, ESC not armed. The steering is NOT inhibited by a
- * battery cutoff; it is only disabled by FAULT.
+ * logic battery cutoff, calibration running, ESC not armed, flash hold. The steering is NOT inhibited
+ * by a battery cutoff; it is only disabled by FAULT and by the flash hold.
+ *
+ * Heartbeat timestamps: cp_sup_handle_frame_at() takes the RECEPTION time of the frame. A heartbeat
+ * feeds the watchdog with that time (not the processing time), is ignored when older than the last
+ * accepted one or older than hb_timeout_ms, so a backlog of stale frames after a stall cannot keep the
+ * motor alive. cp_sup_handle_frame() = reception time equal to processing time.
+ *
+ * Flash window (NVS write stalls both cores): the firmware passes "a write is requested" with
+ * cp_sup_set_flash_request(). The supervisor enters the FLASH HOLD only once nothing moves (no active
+ * motion, throttle neutral, steering drive 0, no calibration); during the hold the throttle is
+ * inhibited, the steering loop is disabled (so it never believes it drives while the hardware is at 0:
+ * no false stall), MOTION_CMD and STEER_CALIBRATE get NACK(BUSY). cp_sup_flash_granted() is true while
+ * held and the outputs of the last tick are at rest; the firmware only writes while it is true.
  *
  * NACK rules per message: see cp_supervisor.c (handle_motion etc.) and firmware/s3/README.md.
  */
@@ -99,6 +111,10 @@ typedef struct {
     uint16_t telemetry_period_ms;
     bool limit_save_pending;
     uint8_t reset_reason;
+    /* flash window */
+    bool flash_req;
+    bool flash_hold;
+    bool flash_granted;
 } cp_sup_t;
 
 void cp_sup_config_default(cp_sup_config_t *cfg);
@@ -108,6 +124,13 @@ void cp_sup_init(cp_sup_t *s, const cp_sup_config_t *cfg, uint32_t now_ms, uint8
 
 /* Handles one received frame (any link) and returns what to answer on that link. */
 cp_reply_t cp_sup_handle_frame(cp_sup_t *s, const cp_frame_t *f, uint32_t now_ms);
+/* Same, with the time the frame was received (heartbeat watchdog uses it, see above). */
+cp_reply_t cp_sup_handle_frame_at(cp_sup_t *s, const cp_frame_t *f, uint32_t now_ms, uint32_t rx_ms);
+
+/* Flash window handshake (see above). */
+void cp_sup_set_flash_request(cp_sup_t *s, bool requested);
+bool cp_sup_flash_granted(const cp_sup_t *s);
+bool cp_sup_flash_hold(const cp_sup_t *s);
 
 /* One control step: heartbeat watchdog, expiry, batteries, steering loop, throttle. */
 void cp_sup_tick(cp_sup_t *s, uint32_t now_ms, const cp_sup_inputs_t *in, cp_sup_outputs_t *out);

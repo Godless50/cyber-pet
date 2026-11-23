@@ -177,9 +177,9 @@ static void test_absent_drive_policy_cutoff(void)
 {
     setup_drive(0);
     run(1000, 8000, 0, true);
-    run(280, 0, 0, true);
+    run(40, 0, 0, true);
     CHECK(!cp_batt_absent(&B));
-    run(80, 0, 0, true); /* persistence 300 ms + ~30 ms filter delay */
+    run(20, 0, 0, true); /* default drive persistence 50 ms on the unfiltered value */
     CHECK(cp_batt_absent(&B));
     CHECK(cp_batt_cutoff(&B));
     int32_t arg = -1;
@@ -189,7 +189,7 @@ static void test_absent_drive_policy_cutoff(void)
     run(10000, 0, 0, true);
     CHECK_EQ(count_events(CP_EVT_DRIVE_BATT_WARN, NULL), 0);
     /* reconnect a full pack */
-    run(320, 8200, 0, true);
+    run(60, 8200, 0, true);
     CHECK(!cp_batt_absent(&B));
     CHECK(cp_batt_cutoff(&B)); /* latched until recovery persistence */
     run(2100, 8200, 0, true);
@@ -198,6 +198,19 @@ static void test_absent_drive_policy_cutoff(void)
     setup_drive(0);
     run(400, 0, 0, true);
     CHECK(cp_batt_absent(&B));
+    /* Item 6 defaults: an ESC brown-out level dip (4.0 V) counts as "absent", a 6 V sag does not. */
+    cp_batt_config_t c;
+    cp_batt_config_default_drive(&c);
+    CHECK_EQ(c.absent_mv, 4500);
+    CHECK_EQ(c.absent_persist_ms, 50);
+    setup_drive(0);
+    run(1000, 8000, 0, true);
+    run(60, 4000, 0, true);
+    CHECK(cp_batt_absent(&B));
+    run(60, 8000, 0, true);
+    CHECK(!cp_batt_absent(&B));
+    run(5000, 6000, 900, false);
+    CHECK(!cp_batt_absent(&B));
 }
 
 static void test_absent_logic_policy_ignore(void)

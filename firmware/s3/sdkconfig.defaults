@@ -20,7 +20,7 @@ CONFIG_ESP_BROWNOUT_DET=y
 
 # Panic: reboot. No console, so nothing is printed and the reboot is immediate.
 CONFIG_ESP_SYSTEM_PANIC_PRINT_REBOOT=y
-CONFIG_ESP_COREDUMP_ENABLE_TO_NONE=y
+# Core dump and PSRAM components are not part of this build (COMPONENTS main in CMakeLists.txt).
 
 # The PC link (UART0 or USB Serial/JTAG) carries binary frames: no text console on it.
 # ESP_LOG output is re-routed into LOG frames by the firmware (cp_link.c).

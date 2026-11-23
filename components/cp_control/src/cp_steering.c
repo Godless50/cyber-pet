@@ -28,12 +28,17 @@ void cp_steering_config_default(cp_steering_config_t *c)
     c->range_excursion_adc = 200;
     c->range_persist_ms = 50;
     c->cal_duty_permille = 250;
-    c->cal_still_delta_adc = 6;
+    c->cal_still_delta_adc = 20;
     c->cal_still_ms = 300;
     c->cal_timeout_ms = 4000;
     c->cal_min_move_adc = 30;
     c->cal_pause_ms = 150;
     c->cal_center_timeout_ms = 2000;
+    c->stall_low_ms = 1500;
+    c->progress_delta_adc = 15;
+    c->motion_block_ms = 50;
+    c->drive_budget_ms = 3000;
+    c->budget_credit_ms_per_100adc = 200;
 }
 
 static void sanitise(cp_steering_config_t *c)
@@ -87,6 +92,22 @@ static void sanitise(cp_steering_config_t *c)
     if (c->cal_still_ms == 0u) {
         c->cal_still_ms = 1u;
     }
+    if (c->motion_block_ms < 10u) {
+        c->motion_block_ms = 10u;
+    }
+    /* the still window must fit into the 8-block history (7 block distances) */
+    if ((uint32_t)c->motion_block_ms * 7u < c->cal_still_ms) {
+        c->motion_block_ms = (uint16_t)((c->cal_still_ms + 6u) / 7u);
+    }
+    if (c->progress_delta_adc == 0u) {
+        c->progress_delta_adc = 1u;
+    }
+    if (c->stall_low_ms < c->stall_ms) {
+        c->stall_low_ms = c->stall_ms;
+    }
+    if (c->drive_budget_ms < c->stall_ms) {
+        c->drive_budget_ms = c->stall_ms;
+    }
 }
 
 void cp_steering_init(cp_steering_t *s, const cp_steering_config_t *cfg, uint32_t now_ms)
@@ -132,6 +153,20 @@ void cp_steering_init(cp_steering_t *s, const cp_steering_config_t *cfg, uint32_
     s->last_cal_result = CP_STEER_CAL_OK;
     s->have_last = false;
     s->last_ms = now_ms;
+    s->last_med = 0;
+    s->blk_sum = 0.0f;
+    s->blk_n = 0;
+    s->blk_start_ms = now_ms;
+    for (int i = 0; i < 8; i++) {
+        s->blk_hist[i] = 0.0f;
+    }
+    s->blk_valid = 0;
+    s->blk_new = false;
+    s->prog_active = false;
+    s->prog_best = 0.0f;
+    s->prog_ms = now_ms;
+    s->prog_target = 0;
+    s->budget_ms = 0;
 }
 
 /* ---------------- calibration data ---------------- */
@@ -201,6 +236,7 @@ static void reset_loop(cp_steering_t *s, uint32_t now_ms)
     s->progress_ms = now_ms;
     s->stall_ref_adc = s->adc_f;
     s->stall_ms = now_ms;
+    s->prog_active = false;
 }
 
 bool cp_steering_set_calibration(cp_steering_t *s, const cp_steer_cal_t *cal)
@@ -278,7 +314,15 @@ bool cp_steering_start_calibration(cp_steering_t *s, uint32_t now_ms)
 static void cal_fail(cp_steering_t *s, uint32_t now_ms, cp_evq_t *evq, cp_steer_cal_result_t code)
 {
     s->cal_phase = CP_CAL_IDLE;
-    s->calibrated = false;
+    /* Keep the previous good calibration (what a reboot would load from NVS); the latched fault
+     * still blocks the drive until CLEAR_FAULT. */
+    s->calibrated = s->prev_calibrated;
+    s->cal = s->prev_cal;
+    if (s->calibrated) {
+        derive(s);
+        s->pos = pos_from_adc(s, s->adc_f);
+        s->target = (int16_t)cp_clamp_i32(cp_round_f(s->pos), -1000, 1000);
+    }
     s->drive = 0;
     s->last_cal_result = (uint8_t)code;
     s->faults |= CP_FAULT_STEER_CALIB_FAILED;
@@ -314,16 +358,23 @@ static void cal_begin_leg(cp_steering_t *s, cp_cal_phase_t leg, uint32_t now_ms)
     s->cal_leg_start = s->adc_f;
     s->cal_still_ref = s->adc_f;
     s->cal_still_ms = now_ms;
+    s->blk_valid = 0; /* compare only blocks of this leg */
 }
 
-/* Returns true when the leg has come to rest; *timeout set when the leg ran too long. */
+/* Returns true when the leg has come to rest; *timeout set when the leg ran too long.
+ * Still = net movement of the block averages over cal_still_ms below cal_still_delta_adc. */
 static bool cal_leg_still(cp_steering_t *s, uint32_t now_ms, bool *timeout)
 {
+    uint32_t need = (s->cfg.cal_still_ms + s->cfg.motion_block_ms - 1u) / s->cfg.motion_block_ms;
     *timeout = false;
-    if (cp_absf(s->adc_f - s->cal_still_ref) > (float)s->cfg.cal_still_delta_adc) {
-        s->cal_still_ref = s->adc_f;
-        s->cal_still_ms = now_ms;
-    } else if (cp_elapsed(now_ms, s->cal_still_ms) >= s->cfg.cal_still_ms) {
+    if (need < 1u) {
+        need = 1u;
+    }
+    if (need > 7u) {
+        need = 7u;
+    }
+    if (s->blk_new && s->blk_valid > need &&
+        cp_absf(s->blk_hist[0] - s->blk_hist[need]) < (float)s->cfg.cal_still_delta_adc) {
         return true;
     }
     if (cp_elapsed(now_ms, s->cal_phase_ms) >= s->cfg.cal_timeout_ms) {
@@ -498,20 +549,9 @@ static int16_t control_step(cp_steering_t *s, uint32_t now_ms, uint32_t dt_ms)
     if (!s->settled) {
         if (aerr <= (float)c->deadband_permille) {
             enter_settle(s);
-        } else if (aerr <= (float)c->give_up_band_permille) {
-            float progress = (float)c->deadband_permille / 3.0f;
-            if (progress < 1.0f) {
-                progress = 1.0f;
-            }
-            if (cp_absf(s->pos - s->progress_ref) >= progress) {
-                s->progress_ref = s->pos;
-                s->progress_ms = now_ms;
-            } else if (cp_elapsed(now_ms, s->progress_ms) >= c->give_up_ms) {
-                enter_settle(s);
-            }
-        } else {
-            s->progress_ref = s->pos;
-            s->progress_ms = now_ms;
+        } else if (aerr <= (float)c->give_up_band_permille && s->prog_active &&
+                   cp_elapsed(now_ms, s->prog_ms) >= c->give_up_ms) {
+            enter_settle(s); /* close enough and not getting closer: stop (no hum, no fault) */
         }
     }
     if (s->settled) {
@@ -570,6 +610,7 @@ static void filter_sample(cp_steering_t *s, uint16_t raw)
             med = c;
         }
     }
+    s->last_med = med;
     if (!s->have_sample) {
         s->adc_f = (float)med;
         s->have_sample = true;
@@ -597,6 +638,66 @@ static void range_check(cp_steering_t *s, uint32_t now_ms)
     }
 }
 
+static void block_update(cp_steering_t *s, uint32_t now_ms)
+{
+    s->blk_new = false;
+    s->blk_sum += (float)s->last_med;
+    s->blk_n++;
+    if (cp_elapsed(now_ms, s->blk_start_ms) >= s->cfg.motion_block_ms) {
+        for (int i = 7; i > 0; i--) {
+            s->blk_hist[i] = s->blk_hist[i - 1];
+        }
+        s->blk_hist[0] = s->blk_sum / (float)s->blk_n;
+        if (s->blk_valid < 8u) {
+            s->blk_valid++;
+        }
+        s->blk_sum = 0.0f;
+        s->blk_n = 0;
+        s->blk_start_ms = now_ms;
+        s->blk_new = true;
+    }
+}
+
+static void budget_drain(cp_steering_t *s, uint32_t dt_ms)
+{
+    s->budget_ms = s->budget_ms > dt_ms ? s->budget_ms - dt_ms : 0u;
+}
+
+/* Progress supervision of a non-zero drive. Returns true when the drive must be cut (stall latched). */
+static bool supervise_progress(cp_steering_t *s, uint32_t now_ms, uint32_t dt_ms, int16_t drive, cp_evq_t *evq)
+{
+    const cp_steering_config_t *c = &s->cfg;
+    float want = cp_steering_pos_to_adc(s, (float)s->target);
+    if (drive == 0) {
+        s->prog_active = false;
+        budget_drain(s, dt_ms);
+        return false;
+    }
+    if (!s->prog_active || s->prog_target != s->target) {
+        s->prog_active = true;
+        s->prog_target = s->target;
+        s->prog_best = cp_absf(want - s->adc_f);
+        s->prog_ms = now_ms;
+    } else if (s->blk_new && s->blk_valid > 0u) {
+        float e = cp_absf(want - s->blk_hist[0]);
+        if (s->prog_best - e >= (float)c->progress_delta_adc) {
+            float gained = s->prog_best - e;
+            uint32_t credit = (uint32_t)(gained * (float)c->budget_credit_ms_per_100adc / 100.0f);
+            s->budget_ms = s->budget_ms > credit ? s->budget_ms - credit : 0u;
+            s->prog_best = e;
+            s->prog_ms = now_ms;
+        }
+    }
+    s->budget_ms += dt_ms;
+    uint32_t limit = cp_abs_i32(drive) >= (int32_t)c->stall_duty_permille ? c->stall_ms : c->stall_low_ms;
+    if (cp_elapsed(now_ms, s->prog_ms) >= limit || s->budget_ms >= c->drive_budget_ms) {
+        s->faults |= CP_FAULT_STEER_STALL;
+        cp_evq_push(evq, now_ms, CP_EVT_STEER_STALL, (int32_t)s->adc_raw);
+        return true;
+    }
+    return false;
+}
+
 int16_t cp_steering_update(cp_steering_t *s, uint32_t now_ms, uint16_t adc_raw, bool drive_enable,
                            cp_evq_t *evq)
 {
@@ -609,6 +710,7 @@ int16_t cp_steering_update(cp_steering_t *s, uint32_t now_ms, uint16_t adc_raw, 
     s->last_ms = now_ms;
 
     filter_sample(s, adc_raw);
+    block_update(s, now_ms);
     if (s->calibrated) {
         s->pos = pos_from_adc(s, s->adc_f);
     }
@@ -627,26 +729,15 @@ int16_t cp_steering_update(cp_steering_t *s, uint32_t now_ms, uint16_t adc_raw, 
     }
     if (!s->calibrated || s->faults != 0u || !drive_enable) {
         reset_loop(s, now_ms);
+        budget_drain(s, dt);
         s->drive = 0;
         return 0;
     }
 
     drive = control_step(s, now_ms, dt);
-
-    /* Stall protection. */
-    if (cp_abs_i32(drive) >= (int32_t)s->cfg.stall_duty_permille) {
-        if (cp_absf(s->adc_f - s->stall_ref_adc) > (float)s->cfg.stall_delta_adc) {
-            s->stall_ref_adc = s->adc_f;
-            s->stall_ms = now_ms;
-        } else if (cp_elapsed(now_ms, s->stall_ms) >= s->cfg.stall_ms) {
-            s->faults |= CP_FAULT_STEER_STALL;
-            cp_evq_push(evq, now_ms, CP_EVT_STEER_STALL, (int32_t)s->adc_raw);
-            reset_loop(s, now_ms);
-            drive = 0;
-        }
-    } else {
-        s->stall_ref_adc = s->adc_f;
-        s->stall_ms = now_ms;
+    if (supervise_progress(s, now_ms, dt, drive, evq)) {
+        reset_loop(s, now_ms);
+        drive = 0;
     }
     s->drive = drive;
     return drive;
@@ -678,6 +769,7 @@ uint16_t cp_steering_faults(const cp_steering_t *s)
 void cp_steering_clear_faults(cp_steering_t *s, uint32_t now_ms)
 {
     s->faults = 0;
+    s->budget_ms = 0;
     s->range_bad = false;
     reset_loop(s, now_ms);
     cp_steering_hold(s);

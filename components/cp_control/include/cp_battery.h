@@ -49,9 +49,9 @@ typedef struct {
     uint16_t recover_mv;              /* default 7200 */
     uint16_t load_cutoff_mv;          /* default 6000 for drive, 0 = off */
     uint16_t persist_ms;              /* default 2000 */
-    uint16_t absent_mv;               /* default 2000 */
+    uint16_t absent_mv;               /* default drive 4500 (ESC brown-out level [NOT MEASURED]), logic 2000 */
     uint16_t absent_hyst_mv;          /* default 500 */
-    uint16_t absent_persist_ms;       /* default 300 */
+    uint16_t absent_persist_ms;       /* default drive 50, logic 300 */
     bool load_gated;                  /* drive: true, logic: false */
     uint16_t quiet_throttle_permille; /* default 50 */
     uint16_t settle_ms;               /* default 500 */

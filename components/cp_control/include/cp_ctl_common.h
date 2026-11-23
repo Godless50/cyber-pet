@@ -58,6 +58,14 @@ static inline int32_t cp_round_f(float v)
     return (int32_t)(v < 0.0f ? v - 0.5f : v + 0.5f);
 }
 
+/*
+ * Fixed-period scheduler on a time grid (e.g. the 20 ms ESC pulse). *next_ms is the next boundary.
+ * Returns true when it is due (now >= *next_ms) and advances it by exactly period_ms, so the long-term
+ * period equals period_ms even with tick jitter. When more than max_late_ms behind (stall), it resyncs
+ * to now + period_ms instead of bursting.
+ */
+bool cp_period_due(uint32_t *next_ms, uint32_t now_ms, uint32_t period_ms, uint32_t max_late_ms);
+
 /* ---- Event queue (single producer = control logic, single consumer = the same control task) ---- */
 
 #define CP_EVQ_CAPACITY 32u

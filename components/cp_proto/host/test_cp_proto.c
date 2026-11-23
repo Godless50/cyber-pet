@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "cp_proto.h"
 
@@ -878,6 +879,195 @@ static void test_parser_flush(void)
     CHECK_EQ(p.frames_ok, 3);
 }
 
+/* ---- worst-case throughput and exact behaviour against a reference model (review item 8) ---- */
+
+/* Reference: the original straightforward parser (bitwise CRC, one memmove per dropped byte).
+ * Kept here verbatim in behaviour so the optimised parser can be compared byte for byte. */
+static uint16_t ref_crc16(uint16_t crc, const uint8_t *data, size_t len)
+{
+    size_t i;
+    for (i = 0; i < len; i++) {
+        int b;
+        crc = (uint16_t)(crc ^ ((uint16_t)data[i] << 8));
+        for (b = 0; b < 8; b++) {
+            crc = (crc & 0x8000u) ? (uint16_t)((crc << 1) ^ 0x1021u) : (uint16_t)(crc << 1);
+        }
+    }
+    return crc;
+}
+
+typedef struct {
+    uint8_t buf[CP_MAX_FRAME];
+    uint16_t fill;
+    uint32_t frames_ok, crc_errors, dropped_bytes;
+} ref_parser_t;
+
+static void ref_drop(ref_parser_t *p, uint16_t n)
+{
+    if (n >= p->fill) {
+        p->dropped_bytes += p->fill;
+        p->fill = 0;
+        return;
+    }
+    memmove(p->buf, p->buf + n, (size_t)(p->fill - n));
+    p->fill = (uint16_t)(p->fill - n);
+    p->dropped_bytes += n;
+}
+
+static int ref_resolve(ref_parser_t *p, cp_frame_t *out)
+{
+    for (;;) {
+        uint16_t total, i;
+        if (p->fill == 0) {
+            return 0;
+        }
+        if (p->buf[0] != CP_SYNC0) {
+            for (i = 1; i < p->fill && p->buf[i] != CP_SYNC0; i++) {
+            }
+            ref_drop(p, i);
+            continue;
+        }
+        if (p->fill >= 2 && p->buf[1] != CP_SYNC1) {
+            ref_drop(p, 1);
+            continue;
+        }
+        if (p->fill < 5) {
+            return 0;
+        }
+        total = (uint16_t)(p->buf[4] + CP_FRAME_OVERHEAD);
+        if (p->fill < total) {
+            return 0;
+        }
+        if (ref_crc16(0xFFFFu, &p->buf[2], (size_t)(total - 4u)) !=
+            (uint16_t)(((uint16_t)p->buf[total - 2] << 8) | p->buf[total - 1])) {
+            p->crc_errors++;
+            ref_drop(p, 1);
+            continue;
+        }
+        out->type = p->buf[2];
+        out->seq = p->buf[3];
+        out->len = p->buf[4];
+        memset(out->payload, 0, sizeof(out->payload));
+        memcpy(out->payload, &p->buf[5], out->len);
+        p->frames_ok++;
+        if (total < p->fill) {
+            memmove(p->buf, p->buf + total, (size_t)(p->fill - total));
+        }
+        p->fill = (uint16_t)(p->fill - total);
+        return 1;
+    }
+}
+
+/* Feeds the whole stream through both parsers (byte by byte for the reference) and compares every
+ * emitted frame, the consumed counts and all counters. */
+static void compare_with_reference(const uint8_t *data, size_t n)
+{
+    cp_parser_t p;
+    ref_parser_t r;
+    cp_frame_t f, rf;
+    size_t off = 0;
+    cp_parser_init(&p);
+    memset(&r, 0, sizeof(r));
+    while (off < n) {
+        size_t used = 0;
+        bool got = cp_parser_feed(&p, data + off, n - off, &used, &f);
+        /* reference: same bytes, one at a time */
+        int rgot = ref_resolve(&r, &rf);
+        size_t k = 0;
+        while (!rgot && k < used) {
+            r.buf[r.fill++] = data[off + k];
+            k++;
+            rgot = ref_resolve(&r, &rf);
+        }
+        CHECK_EQ(k, used);
+        CHECK_EQ(got, rgot != 0);
+        if (got && rgot) {
+            CHECK(f.type == rf.type && f.seq == rf.seq && f.len == rf.len);
+            CHECK_BYTES(f.payload, rf.payload, sizeof(f.payload));
+        }
+        if (!got && used == 0) {
+            break;
+        }
+        off += used;
+    }
+    CHECK_EQ(p.fill, r.fill);
+    CHECK_BYTES(p.buf, r.buf, r.fill);
+    CHECK_EQ(p.frames_ok, r.frames_ok);
+    CHECK_EQ(p.crc_errors, r.crc_errors);
+    CHECK_EQ(p.dropped_bytes, r.dropped_bytes);
+}
+
+static void test_parser_worst_case(void)
+{
+    static uint8_t in[1u << 20];
+    static const uint8_t pat[5] = {0xAA, 0x55, 0x00, 0x00, 0xFF};
+    size_t n = sizeof(in), i, off = 0;
+    cp_parser_t p;
+    cp_frame_t f;
+    clock_t t0, t1;
+    double s_per_mb;
+
+    /* CRC table == bitwise definition, any chunking */
+    for (i = 0; i < 4096; i++) {
+        in[i] = (uint8_t)rnd();
+    }
+    CHECK_EQ(cp_crc16(0xFFFFu, in, 4096), ref_crc16(0xFFFFu, in, 4096));
+    CHECK_EQ(cp_crc16(cp_crc16(0xFFFFu, in, 1000), in + 1000, 3096), ref_crc16(0xFFFFu, in, 4096));
+    CHECK_EQ(cp_crc16(0xFFFFu, (const uint8_t *)"123456789", 9), 0x29B1);
+
+    for (i = 0; i < n; i++) {
+        in[i] = pat[i % 5];
+    }
+    cp_parser_init(&p);
+    t0 = clock();
+    while (off < n) {
+        size_t used = 0;
+        cp_parser_feed(&p, in + off, n - off, &used, &f);
+        if (used == 0) {
+            break;
+        }
+        off += used;
+    }
+    t1 = clock();
+    s_per_mb = (double)(t1 - t0) / (double)CLOCKS_PER_SEC;
+    printf("parser worst case (AA 55 00 00 FF)*: %.3f s per MiB (%.0f ns/byte, this build)\n", s_per_mb,
+           s_per_mb * 1e9 / (double)n);
+    CHECK_EQ(off, n);
+    CHECK_EQ(p.crc_errors, n / 5u - 52u); /* one failed LEN=255 candidate per 5 bytes, last ones pending */
+    /* Sane bound even for an unoptimised sanitizer build: 921600 baud is ~90 KiB/s, so this keeps the
+     * worst case well below the line rate. */
+    CHECK(s_per_mb < 1.0);
+
+    /* exact behaviour preserved: pathological, random, frames mixed with garbage */
+    compare_with_reference(in, 20000);
+    for (i = 0; i < 60000; i++) {
+        in[i] = (uint8_t)rnd();
+    }
+    compare_with_reference(in, 60000);
+    {
+        size_t pos = 0;
+        while (pos < 60000u - 300u) {
+            uint8_t pl[255];
+            size_t len = rnd() % 40u, j;
+            for (j = 0; j < len; j++) {
+                pl[j] = (uint8_t)rnd();
+            }
+            if (rnd() % 3u == 0u) {
+                in[pos++] = 0xAA;
+                in[pos++] = 0x55;
+                in[pos++] = (uint8_t)rnd();
+            } else if (rnd() % 2u == 0u) {
+                pos += mk(in + pos, (uint8_t)rnd(), (uint8_t)rnd(), pl, len);
+            } else {
+                size_t m = mk(in + pos, 0x02, 7, pl, len);
+                in[pos + rnd() % m] ^= (uint8_t)(1u << (rnd() % 8u));
+                pos += m;
+            }
+        }
+        compare_with_reference(in, pos);
+    }
+}
+
 int main(void)
 {
     test_crc();
@@ -891,6 +1081,7 @@ int main(void)
     test_parser_flush();
     test_bitflips();
     test_fuzz();
+    test_parser_worst_case();
     printf("%lu checks, %lu failed\n", g_checks, g_fail);
     return g_fail ? 1 : 0;
 }

@@ -6,10 +6,12 @@
  *   1. measure the real period; > CONFIG_CP_CONTROL_OVERRUN_MS latches CP_FAULT_LOOP_OVERRUN (excused
  *      only while a flash write window is open, see cp_storage.h)
  *   2. link RX overflow flags -> CP_FAULT_LINK_RX_OVERFLOW
- *   3. drain received frames (queue from the RX tasks), answer ACK/NACK to the source link
- *   4. read the ADC, cp_sup_tick(), write DRV8833 duty; ESC pulse every 20 ms
+ *   3. drain received frames (queue from the RX tasks; heartbeat watchdog uses their RECEPTION time),
+ *      answer ACK/NACK to the source link
+ *   4. read the ADC, flash request -> supervisor, cp_sup_tick(), write DRV8833 duty; ESC pulse on a
+ *      fixed 20 ms grid (cp_period_due)
  *   5. events / telemetry / INFO -> TX queue; persistence requests -> storage task
- *   6. flash window grant, feed the task watchdog
+ *   6. flash window grant (from the supervisor), feed the task watchdog
  */
 #ifndef CP_CONTROL_TASK_H
 #define CP_CONTROL_TASK_H

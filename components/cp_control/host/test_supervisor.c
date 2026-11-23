@@ -723,15 +723,21 @@ static void test_calibration_via_service(void)
     run(15000, true);
     CHECK_EQ(cp_sup_faults(&S), CP_FAULT_STEER_CALIB_FAILED);
     CHECK_EQ(cp_sup_state(&S), CP_STATE_FAULT);
-    CHECK((cp_sup_flags(&S) & CP_FLAG_STEER_CALIBRATED) == 0);
+    /* item 10: the previous good calibration is kept (as after a reboot), the fault still latches */
+    CHECK((cp_sup_flags(&S) & CP_FLAG_STEER_CALIBRATED) != 0);
     int32_t arg = 0;
     CHECK_EQ(count_events(CP_EVT_STEER_CALIB_FAILED, &arg), 1);
     CHECK_EQ(arg, CP_STEER_CAL_NO_MOVEMENT);
+    CHECK(!cp_sup_take_cal_save(&S, &cal));
+    CHECK_NACK(motion(0, 100, 100), CP_NACK_INHIBITED);
     CHECK_ACK(service(CP_SVC_CLEAR_FAULT, 0));
     run(20, true);
     CHECK_EQ(cp_sup_state(&S), CP_STATE_IDLE);
-    CHECK_NACK(motion(0, 100, 100), CP_NACK_NOT_READY);
-    CHECK_ACK(motion(100, 0, 100)); /* throttle-only driving works while uncalibrated */
+    P.motor_disconnected = false;
+    CHECK_ACK(motion(0, -300, 1000));
+    run(900, true);
+    cp_sup_fill_telemetry(&S, now, &t);
+    CHECK(abs(t.steer_pos_permille + 300) <= 60);
 }
 
 static void test_drive_pack_absent_disarms(void)
@@ -1059,6 +1065,165 @@ static void test_review_property_invariants(void)
     fuzz_invariants(CP_REVERSE_DIRECT, 0x77777u);
 }
 
+static cp_reply_t hb_at(uint32_t rx_ms)
+{
+    uint8_t p[CP_LEN_HEARTBEAT] = {0};
+    cp_frame_t f;
+    memset(&f, 0, sizeof(f));
+    f.type = CP_MSG_HEARTBEAT;
+    f.seq = seq++;
+    f.len = CP_LEN_HEARTBEAT;
+    memcpy(f.payload, p, sizeof(p));
+    return cp_sup_handle_frame_at(&S, &f, now, rx_ms);
+}
+
+/* Item 4: a heartbeat that waited in a queue during a control-task stall must not look fresh. */
+static void test_review_stale_heartbeat_after_stall(void)
+{
+    const uint32_t starts[] = {1000u, 0xFFFFFFFFu - 4000u}; /* second one wraps during the test */
+    for (unsigned k = 0; k < 2; k++) {
+        setup(starts[k]);
+        boot_ready();
+        CHECK_ACK(service(CP_SVC_SET_THROTTLE_LIMIT, 300));
+        CHECK_ACK(motion(1000, 0, 2000));
+        for (int i = 0; i < 100; i++) {
+            if (i % 20 == 0) {
+                hb_at(now);
+            }
+            tick_dt(5);
+        }
+        CHECK(OUT.esc_pulse_us > 1500);
+        uint32_t T = now; /* host dies; its last heartbeat (received at T) sits in the RX queue */
+        now += 240;       /* control task stalled */
+        hb_at(T);         /* processed late, stamped with its reception time */
+        uint32_t neutral_at = 0;
+        for (int i = 0; i < 100 && neutral_at == 0; i++) {
+            tick_dt(5);
+            if (OUT.esc_pulse_us == 1500) {
+                neutral_at = now;
+            }
+        }
+        CHECK(neutral_at != 0 && neutral_at - T <= 255);
+        /* A heartbeat already older than the timeout never restores; an older one never rewinds. */
+        hb_at(now - 300);
+        tick_dt(5);
+        CHECK((cp_sup_flags(&S) & CP_FLAG_HEARTBEAT_OK) == 0);
+        hb_at(now);
+        tick_dt(5);
+        CHECK((cp_sup_flags(&S) & CP_FLAG_HEARTBEAT_OK) != 0);
+        uint32_t fresh = now;
+        hb_at(fresh - 100); /* out-of-order older frame: ignored */
+        while (now - fresh <= 250) {
+            tick_dt(1);
+        }
+        CHECK((cp_sup_flags(&S) & CP_FLAG_HEARTBEAT_OK) == 0);
+        /* reception time "after" processing (task clock skew) is clamped to now */
+        hb_at(now + 50);
+        tick_dt(5);
+        CHECK((cp_sup_flags(&S) & CP_FLAG_HEARTBEAT_OK) != 0);
+    }
+}
+
+/* Item 3: flash window: hold only at rest, throttle inhibited, MOTION BUSY, no false stall. */
+static void test_review_flash_window(void)
+{
+    setup(0);
+    load_cal();
+    boot_ready();
+    CHECK_ACK(motion(800, 400, 1000));
+    run(300, true);
+    CHECK(OUT.esc_pulse_us > 1500);
+    cp_sup_set_flash_request(&S, true);
+    run(200, true); /* moving: request stays pending, nothing is interrupted */
+    CHECK(!cp_sup_flash_hold(&S));
+    CHECK(!cp_sup_flash_granted(&S));
+    CHECK(OUT.esc_pulse_us > 1500);
+    CHECK_ACK(motion(800, 400, 300)); /* still accepted while only requested */
+    for (int i = 0; i < 400 && !cp_sup_flash_granted(&S); i++) {
+        if (i % 20 == 0) {
+            hb();
+        }
+        tick_dt(5);
+    }
+    CHECK(cp_sup_flash_granted(&S));
+    CHECK_EQ(OUT.esc_pulse_us, 1500);
+    CHECK_EQ(OUT.steer_drive_permille, 0);
+    CHECK_NACK(motion(500, 0, 1000), CP_NACK_BUSY);
+    CHECK_NACK(motion(0, 0, 1000), CP_NACK_BUSY);
+    CHECK_NACK(service(CP_SVC_STEER_CALIBRATE, 0), CP_NACK_BUSY);
+    CHECK_ACK(stop(0)); /* STOP is always ACKed */
+    /* Push the wheels away during a long window: the loop is disabled, no drive, no stall. */
+    P.pos = 2600.0f;
+    for (int i = 0; i < 600; i++) { /* 3 s */
+        if (i % 20 == 0) {
+            hb();
+        }
+        tick_dt(5);
+        CHECK_EQ(OUT.esc_pulse_us, 1500);
+        CHECK_EQ(OUT.steer_drive_permille, 0);
+        CHECK(cp_sup_flash_granted(&S));
+    }
+    CHECK_EQ(cp_sup_faults(&S), 0);
+    cp_sup_set_flash_request(&S, false);
+    CHECK(!cp_sup_flash_granted(&S));
+    run(1000, true);
+    CHECK_EQ(cp_sup_faults(&S), 0);
+    CHECK_ACK(motion(500, 0, 300));
+    run(200, true);
+    CHECK(OUT.esc_pulse_us > 1500);
+    /* A request during a calibration waits for its end and does not abort it. */
+    CHECK_ACK(stop(0));
+    run(50, true);
+    drain_events();
+    CHECK_ACK(service(CP_SVC_STEER_CALIBRATE, 0));
+    cp_sup_set_flash_request(&S, true);
+    for (int i = 0; i < 4000 && (cp_sup_flags(&S) & CP_FLAG_STEER_CALIBRATING); i++) {
+        if (i % 20 == 0) {
+            hb();
+        }
+        tick_dt(5);
+        CHECK(!cp_sup_flash_granted(&S));
+    }
+    CHECK_EQ(count_events(CP_EVT_STEER_CALIB_DONE, NULL), 1);
+    run(100, true);
+    CHECK(cp_sup_flash_granted(&S));
+}
+
+/* Item 7: fixed 20 ms ESC grid (no 20/25 ms alternation), resync after a stall without a burst. */
+static void test_review_period_grid(void)
+{
+    uint32_t rng = 0x6121Du;
+    uint32_t t = 0xFFFFFFFFu - 10000u, next = t;
+    uint32_t count = 0, last = 0, min_gap = 1000, max_gap = 0;
+    for (int i = 0; i < 20000; i++) {
+        t += (uint32_t)test_rand_range(&rng, 3, 7); /* 5 ms tick with jitter */
+        if (cp_period_due(&next, t, 20, 40)) {
+            if (count > 0) {
+                uint32_t g = t - last;
+                min_gap = g < min_gap ? g : min_gap;
+                max_gap = g > max_gap ? g : max_gap;
+            }
+            last = t;
+            count++;
+        }
+    }
+    uint32_t span = 20000u * 5u;
+    CHECK(count >= span / 20u - 50u && count <= span / 20u + 50u); /* long-term period 20 ms */
+    CHECK(max_gap <= 27);
+    t = 1000;
+    next = t;
+    int due = 0;
+    for (int i = 0; i < 40; i++) {
+        t += 5;
+        due += cp_period_due(&next, t, 20, 40) ? 1 : 0;
+    }
+    CHECK_EQ(due, 11); /* t=1005 (initial boundary 1000), then every 4th 5 ms tick: 1020..1200 */
+    t += 500; /* stall */
+    CHECK(cp_period_due(&next, t, 20, 40));
+    CHECK(!cp_period_due(&next, t + 5, 20, 40)); /* resynced: no burst of catch-up pulses */
+    CHECK(cp_period_due(&next, t + 20, 20, 40));
+}
+
 int main(void)
 {
     RUN(test_boot_and_arming);
@@ -1082,5 +1247,8 @@ int main(void)
     RUN(test_time_wrap_motion_and_loss);
     RUN(test_review_drive_dip_forces_rearm);
     RUN(test_review_property_invariants);
+    RUN(test_review_stale_heartbeat_after_stall);
+    RUN(test_review_flash_window);
+    RUN(test_review_period_grid);
     return test_summary("test_supervisor");
 }

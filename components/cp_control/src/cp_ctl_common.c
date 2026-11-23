@@ -2,6 +2,20 @@
 
 #include <stddef.h>
 
+bool cp_period_due(uint32_t *next_ms, uint32_t now_ms, uint32_t period_ms, uint32_t max_late_ms)
+{
+    uint32_t late = cp_elapsed(now_ms, *next_ms);
+    if (late >= 0x80000000u) {
+        return false; /* boundary still in the future */
+    }
+    if (late > max_late_ms) {
+        *next_ms = now_ms + period_ms;
+    } else {
+        *next_ms += period_ms;
+    }
+    return true;
+}
+
 void cp_evq_init(cp_evq_t *q)
 {
     q->head = 0;

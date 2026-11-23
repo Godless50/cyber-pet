@@ -47,6 +47,9 @@ void cp_sup_init(cp_sup_t *s, const cp_sup_config_t *cfg, uint32_t now_ms, uint8
                                                     CP_TELEMETRY_PERIOD_MAX_MS);
     s->limit_save_pending = false;
     s->reset_reason = reset_reason;
+    s->flash_req = false;
+    s->flash_hold = false;
+    s->flash_granted = false;
     cp_evq_push(&s->evq, now_ms, CP_EVT_BOOT, (int32_t)reset_reason);
 }
 
@@ -77,9 +80,21 @@ static void do_estop(cp_sup_t *s, uint32_t now_ms)
     cp_steering_set_target(&s->steering, 0); /* spec 3.4: wheels to centre (no-op if uncalibrated) */
 }
 
-static void feed_heartbeat(cp_sup_t *s, uint32_t now_ms)
+static void feed_heartbeat(cp_sup_t *s, uint32_t now_ms, uint32_t rx_ms)
 {
-    s->last_hb_ms = now_ms;
+    if (cp_elapsed(now_ms, rx_ms) >= 0x80000000u) {
+        rx_ms = now_ms; /* reception "after" processing: clock skew between tasks, clamp */
+    }
+    if (cp_elapsed(now_ms, rx_ms) > s->cfg.hb_timeout_ms) {
+        return; /* already stale when processed: never feeds (or restores) the watchdog */
+    }
+    if (s->hb_ok) {
+        uint32_t back = cp_elapsed(s->last_hb_ms, rx_ms);
+        if (back != 0u && back < 0x80000000u) {
+            return; /* older than the last accepted heartbeat */
+        }
+    }
+    s->last_hb_ms = rx_ms;
     if (!s->hb_ok) {
         s->hb_ok = true;
         s->hb_ever = true;
@@ -106,7 +121,7 @@ static void handle_motion(cp_sup_t *s, const cp_frame_t *f, uint32_t now_ms, cp_
         nack(r, CP_NACK_BAD_VALUE);
         return;
     }
-    if (cp_steering_is_calibrating(&s->steering)) {
+    if (cp_steering_is_calibrating(&s->steering) || s->flash_hold) {
         nack(r, CP_NACK_BUSY);
         return;
     }
@@ -161,7 +176,7 @@ static void handle_service(cp_sup_t *s, const cp_frame_t *f, uint32_t now_ms, cp
     case CP_SVC_STEER_CALIBRATE:
         if (m.arg != 0) {
             nack(r, CP_NACK_BAD_VALUE);
-        } else if (cp_steering_is_calibrating(&s->steering)) {
+        } else if (cp_steering_is_calibrating(&s->steering) || s->flash_hold) {
             nack(r, CP_NACK_BUSY);
         } else if (all_faults(s) != 0u || !s->hb_ok) {
             nack(r, CP_NACK_INHIBITED);
@@ -223,6 +238,11 @@ static void handle_service(cp_sup_t *s, const cp_frame_t *f, uint32_t now_ms, cp
 
 cp_reply_t cp_sup_handle_frame(cp_sup_t *s, const cp_frame_t *f, uint32_t now_ms)
 {
+    return cp_sup_handle_frame_at(s, f, now_ms, now_ms);
+}
+
+cp_reply_t cp_sup_handle_frame_at(cp_sup_t *s, const cp_frame_t *f, uint32_t now_ms, uint32_t rx_ms)
+{
     cp_reply_t r;
     r.kind = CP_REPLY_NONE;
     r.type = f->type;
@@ -236,7 +256,7 @@ cp_reply_t cp_sup_handle_frame(cp_sup_t *s, const cp_frame_t *f, uint32_t now_ms
         if (!cp_heartbeat_decode(f->payload, f->len, &hb)) {
             nack(&r, CP_NACK_BAD_LENGTH); /* malformed heartbeats never feed the watchdog */
         } else {
-            feed_heartbeat(s, now_ms);
+            feed_heartbeat(s, now_ms, rx_ms);
         }
         break;
     }
@@ -325,11 +345,20 @@ void cp_sup_tick(cp_sup_t *s, uint32_t now_ms, const cp_sup_inputs_t *in, cp_sup
         }
     }
 
+    /* Flash hold: entered only when nothing moves, left as soon as the request is withdrawn. */
+    if (!s->flash_req) {
+        s->flash_hold = false;
+    } else if (!s->flash_hold && !s->motion_active && cp_throttle_is_neutral(&s->throttle) &&
+               cp_steering_drive(&s->steering) == 0 && !cp_steering_is_calibrating(&s->steering)) {
+        s->flash_hold = true;
+    }
+
     /* 4. Steering. */
     if (all_faults(s) != 0u && cp_steering_is_calibrating(&s->steering)) {
         cp_steering_abort_calibration(&s->steering, now_ms, &s->evq);
     }
-    int16_t drive = cp_steering_update(&s->steering, now_ms, in->steer_adc_raw, all_faults(s) == 0u, &s->evq);
+    int16_t drive = cp_steering_update(&s->steering, now_ms, in->steer_adc_raw,
+                                       all_faults(s) == 0u && !s->flash_hold, &s->evq);
     uint16_t faults = all_faults(s);
     if (faults != 0u) {
         drive = 0;
@@ -337,7 +366,7 @@ void cp_sup_tick(cp_sup_t *s, uint32_t now_ms, const cp_sup_inputs_t *in, cp_sup
 
     /* 5. Throttle. */
     bool inhibit = !s->hb_ok || faults != 0u || cp_batt_cutoff(&s->drive_batt) ||
-                   cp_batt_cutoff(&s->logic_batt) || cp_steering_is_calibrating(&s->steering);
+                   cp_batt_cutoff(&s->logic_batt) || cp_steering_is_calibrating(&s->steering) || s->flash_hold;
     if (inhibit && s->motion_active) {
         cancel_motion(s); /* an inhibited motion never resumes */
     }
@@ -363,6 +392,26 @@ void cp_sup_tick(cp_sup_t *s, uint32_t now_ms, const cp_sup_inputs_t *in, cp_sup
 
     out->esc_pulse_us = pulse;
     out->steer_drive_permille = drive;
+    s->flash_granted = s->flash_hold && pulse == s->throttle.cfg.neutral_us && drive == 0;
+}
+
+void cp_sup_set_flash_request(cp_sup_t *s, bool requested)
+{
+    s->flash_req = requested;
+    if (!requested) {
+        s->flash_hold = false;
+        s->flash_granted = false;
+    }
+}
+
+bool cp_sup_flash_granted(const cp_sup_t *s)
+{
+    return s->flash_granted;
+}
+
+bool cp_sup_flash_hold(const cp_sup_t *s)
+{
+    return s->flash_hold;
 }
 
 void cp_sup_raise_fault(cp_sup_t *s, uint16_t fault_bits, uint32_t now_ms)

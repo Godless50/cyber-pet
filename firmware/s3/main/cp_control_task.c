@@ -112,11 +112,12 @@ static void control_task(void *arg)
     const TickType_t period = pdMS_TO_TICKS(CONFIG_CP_CONTROL_PERIOD_MS);
     TickType_t last_wake = xTaskGetTickCount();
     int64_t prev_start_us = esp_timer_get_time();
-    uint32_t last_esc_ms = now - ESC_PERIOD_MS;
+    uint32_t next_esc_ms = now; /* fixed 20 ms grid */
     uint32_t last_telemetry_ms = now;
     uint32_t last_stats_ms = now;
     uint32_t last_gen = cp_storage_write_generation();
     bool window_was_open = false;
+    bool granted = false;
     int active_link = -1;
     uint32_t overruns = 0;
     cp_rx_item_t item;
@@ -160,7 +161,9 @@ static void control_task(void *arg)
 
         /* 3. received frames */
         for (int k = 0; k < MAX_FRAMES_PER_TICK && xQueueReceive(s_args.rx_queue, &item, 0) == pdTRUE; k++) {
-            cp_reply_t r = cp_sup_handle_frame(&s_sup, &item.frame, now);
+            /* heartbeat watchdog uses the RECEPTION time: a frame that waited in the queue during a
+             * stall of this task does not look fresh */
+            cp_reply_t r = cp_sup_handle_frame_at(&s_sup, &item.frame, now, item.rx_ms);
             if (item.frame.type == CP_MSG_HEARTBEAT && r.kind == CP_REPLY_NONE) {
                 active_link = item.link;
             }
@@ -187,16 +190,15 @@ static void control_task(void *arg)
             in.drive_pin_mv = 0;
             in.logic_pin_mv = 0;
         }
+        /* flash window: the supervisor holds (throttle inhibited, steering loop off) only at rest */
+        cp_sup_set_flash_request(&s_sup, cp_storage_window_requested());
         cp_sup_tick(&s_sup, now, &in, &out);
 
-        bool granted = cp_storage_window_granted();
-        int16_t steer = granted ? 0 : out.steer_drive_permille;
-        err = cp_drv8833_set(steer);
+        err = cp_drv8833_set(out.steer_drive_permille);
         if (err != ESP_OK) {
             ESP_LOGE(TAG, "drv8833: %s", esp_err_to_name(err));
         }
-        if (cp_elapsed(now, last_esc_ms) >= ESC_PERIOD_MS) {
-            last_esc_ms = now;
+        if (cp_period_due(&next_esc_ms, now, ESC_PERIOD_MS, 2u * ESC_PERIOD_MS)) {
             err = cp_esc_pulse(out.esc_pulse_us);
             if (err != ESP_OK && err != ESP_ERR_TIMEOUT) {
                 ESP_LOGE(TAG, "esc pulse: %s", esp_err_to_name(err));
@@ -243,13 +245,10 @@ static void control_task(void *arg)
             log_stats();
         }
 
-        /* 6. flash window: grant only while the actuators are at rest */
+        /* 6. flash window: granted by the supervisor (hold active and outputs at rest this tick) */
         window_was_open = granted;
-        if (cp_storage_window_requested()) {
-            cp_storage_window_grant(granted || cp_sup_actuators_idle(&s_sup));
-        } else {
-            cp_storage_window_grant(false);
-        }
+        granted = cp_sup_flash_granted(&s_sup);
+        cp_storage_window_grant(granted);
 
         err = esp_task_wdt_reset();
         if (err != ESP_OK && err != ESP_ERR_NOT_FOUND) {

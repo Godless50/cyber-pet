@@ -4,9 +4,10 @@
  * A flash write stalls both cores (cache off) for up to tens of ms. To keep that harmless the storage
  * task only writes inside a "flash window" granted by the control task:
  *   storage task: cp_storage requests the window and waits for the grant
- *   control task: grants only while the actuators are idle (throttle neutral, steering drive 0),
- *                 forces the steering drive to 0 while granted and excuses a loop overrun / link
- *                 overflow that happens during the window.
+ *   control task: forwards the request to the supervisor (cp_sup_set_flash_request); the supervisor
+ *                 enters its FLASH HOLD only at rest (throttle inhibited, steering loop disabled,
+ *                 MOTION_CMD NACK BUSY) and grants while its outputs are at rest (host-tested in
+ *                 cp_control). The control task excuses a loop overrun / link overflow in the window.
  * The flags are C11 atomics; nothing else is shared.
  */
 #ifndef CP_STORAGE_H

@@ -27,6 +27,10 @@ void cp_batt_config_default_drive(cp_batt_config_t *c)
 {
     common_defaults(c);
     c->load_cutoff_mv = 6000u;
+    /* "ESC unpowered": near where an ESC would brown out [NOT MEASURED]; short persistence so a
+     * power dip that restarts the ESC also restarts the neutral hold. */
+    c->absent_mv = 4500u;
+    c->absent_persist_ms = 50u;
     c->load_gated = true;
     c->absent_policy = CP_BATT_ABSENT_CUTOFF;
     c->evt_warn = CP_EVT_DRIVE_BATT_WARN;
