@@ -32,7 +32,7 @@ from .protocol import (
     flag_names,
 )
 from .recorder import read_records
-from .scenarios import RUNNERS, TestAbort, parse_volts, run_calibration, wait_telemetry
+from .scenarios import RUNNERS, TestAbort, ensure_ready, parse_volts, run_calibration, wait_telemetry
 from .session import SIM_PORT, open_session
 
 MOTION_TESTS = ("hb-loss", "steer-accuracy", "steer-cycles", "soak")
@@ -132,6 +132,7 @@ def build_parser() -> argparse.ArgumentParser:
     d.add_argument("--throttle", type=_ranged(-1000, 1000), required=True, metavar="PERMILLE")
     d.add_argument("--steer", type=_ranged(-1000, 1000), default=0, metavar="PERMILLE")
     d.add_argument("--ms", type=_ranged(1, 3_600_000), required=True, help="total duration in ms")
+    d.add_argument("--log", metavar="FILE.jsonl", help="record everything to a JSONL file")
 
     s = sub.add_parser("steer", help="move the steering to a position and wait for it")
     s.add_argument("--pos", type=_ranged(-1000, 1000), required=True, metavar="PERMILLE")
@@ -207,7 +208,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 def _need_port(args: argparse.Namespace) -> str:
     if not args.port:
-        raise SystemExit("error: --port is required (run `python -m cpctl ports` to list ports)")
+        _err("error: --port is required (run `python -m cpctl ports` to list ports)")
+        raise SystemExit(2)
     return args.port
 
 
@@ -238,13 +240,13 @@ def cmd_monitor(args: argparse.Namespace) -> int:
         t0 = time.monotonic()
         last_tel = 0.0
         min_dt = 1.0 / args.rate if args.rate > 0 else 0.0
-        with link.subscribe() as sub:
+        with link.subscribe(replay=True) as sub:
             while args.seconds is None or time.monotonic() - t0 < args.seconds:
                 ev = sub.get(0.2)
                 link.check()
                 if ev is None:
                     continue
-                host_s = time.monotonic() - t0
+                host_s = (ev.t_ns - link.started_ns) / 1e9
                 msg = ev.msg
                 if isinstance(msg, Telemetry):
                     if host_s - last_tel >= min_dt:
@@ -280,15 +282,25 @@ def cmd_stop(args: argparse.Namespace) -> int:
         return 0 if resp.ok else 1
 
 
+def _ready(link: Link) -> bool:
+    """Wait (up to 15 s) until the ESC is armed and the device accepts commands."""
+    try:
+        ensure_ready(link, _print)
+        return True
+    except TestAbort as exc:
+        _err(f"error: {exc}")
+        return False
+
+
 def cmd_drive(args: argparse.Namespace) -> int:
     _err("warning: the car will move; wheels should be in the air unless you are test driving")
-    with open_session(_need_port(args), args.baud) as link:
+    with open_session(_need_port(args), args.baud, log_path=args.log, argv=sys.argv) as link:
+        if not _ready(link):
+            return 1
         t_end = time.monotonic() + args.ms / 1000.0
         failures = 0
-        while True:
+        while time.monotonic() < t_end:
             remaining_ms = int((t_end - time.monotonic()) * 1000) + 1
-            if remaining_ms <= 1 and failures == 0 and time.monotonic() >= t_end:
-                break
             duration = max(1, min(2000, remaining_ms))
             try:
                 resp = link.request(MotionCmd(args.throttle, args.steer, duration), timeout_s=0.3, retries=0)
@@ -301,8 +313,6 @@ def cmd_drive(args: argparse.Namespace) -> int:
                 _err(f"no ACK for MOTION_CMD ({failures}/3)")
                 if failures >= 3:
                     return 1
-            if time.monotonic() >= t_end:
-                break
             time.sleep(max(0.0, min(1.0, t_end - time.monotonic())))
         _print("drive finished")
     return 0
@@ -310,6 +320,8 @@ def cmd_drive(args: argparse.Namespace) -> int:
 
 def cmd_steer(args: argparse.Namespace) -> int:
     with open_session(_need_port(args), args.baud) as link:
+        if not _ready(link):
+            return 1
         resp = link.request(MotionCmd(0, args.pos, 2000), timeout_s=0.3)
         if not resp.ok:
             _err(f"steer rejected: {resp.describe()}")
@@ -326,6 +338,8 @@ def cmd_steer(args: argparse.Namespace) -> int:
 
 def cmd_calibrate(args: argparse.Namespace) -> int:
     with open_session(_need_port(args), args.baud) as link:
+        if not _ready(link):
+            return 1
         _print("calibrating steering (the wheels will turn lock to lock)...")
         try:
             lo, hi = run_calibration(link, _print)

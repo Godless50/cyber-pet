@@ -81,6 +81,7 @@ class FakeS3:
         self._tel_count = 0
         self._chatter = 1
         self._boot_reset()
+        self.reboot_at = time.monotonic() + self.cfg.reboot_after_s if self.cfg.reboot_after_s else None
 
     # ---------------------------------------------------------------- control
     def start(self) -> "FakeS3":
@@ -116,7 +117,6 @@ class FakeS3:
         self.hb_ok = False
         self.next_tel = now
         self.last_step = now
-        self.reboot_at = now + c.reboot_after_s if c.reboot_after_s else None
 
     def _uptime_ms(self) -> int:
         return int((time.monotonic() - self.boot_t) * 1000) & 0xFFFFFFFF
@@ -266,6 +266,7 @@ class FakeS3:
         dt = now - self.last_step
         self.last_step = now
         if self.reboot_at is not None and now >= self.reboot_at:
+            self.reboot_at = None
             self._reboot()
             return
         if not self.armed and not c.never_arm and now - self.boot_t >= c.arm_time_s:

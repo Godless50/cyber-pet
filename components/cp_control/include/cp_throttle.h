@@ -112,6 +112,8 @@ uint16_t cp_throttle_update(cp_throttle_t *t, uint32_t now_ms, bool inhibit);
 
 int16_t cp_throttle_target(const cp_throttle_t *t);
 int16_t cp_throttle_applied(const cp_throttle_t *t);
+/* True when the output is exactly neutral (no ramp residue, no brake pulse in progress). */
+bool cp_throttle_is_neutral(const cp_throttle_t *t);
 uint16_t cp_throttle_pulse(const cp_throttle_t *t);
 /* Largest allowed |pulse - neutral| for the ceiling (independent of the runtime limit). */
 uint16_t cp_throttle_ceiling_span_us(const cp_throttle_t *t);

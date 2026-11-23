@@ -191,7 +191,7 @@ def run_arming(link: Link, log: Log, **kw: Any) -> None:
 
 STEER_ACC_DEFAULTS = dict(targets=[0, 300, -300, 600, -600, 900, -900, 0], repeats=2, dwell_s=3.0,
                           max_error_pct=3.0, travel_permille=2000, settle_band_permille=60.0, steady_s=0.5,
-                          max_oscillations=1, drive_eps=0)
+                          max_oscillations=1, drive_eps=0, center_s=1.5)
 
 
 def run_steer_accuracy(link: Link, log: Log, **kw: Any) -> None:
@@ -199,7 +199,7 @@ def run_steer_accuracy(link: Link, log: Log, **kw: Any) -> None:
     ensure_ready(link, log)
     ensure_calibrated(link, log)
     need_ack(link, MotionCmd(0, 0, 2000), "MOTION_CMD (centre)")
-    time.sleep(1.5)
+    time.sleep(prm["center_s"])
     link.mark("test_params", **prm)
     since = link.clock.monotonic_ns()
     try:

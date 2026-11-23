@@ -13,6 +13,7 @@ Each retry is a new frame with a new SEQ; an ACK for any attempt of the same req
 
 from __future__ import annotations
 
+import collections
 import queue
 import threading
 import time
@@ -357,6 +358,8 @@ class Link:
         self._latest_lock = threading.Lock()
         self._last_telemetry: tuple[int, Telemetry] | None = None
         self._events: list[tuple[int, Event]] = []
+        self._history: collections.deque[RxEvent] = collections.deque(maxlen=200)
+        self.started_ns = 0
         self._parser = FrameParser()
         self._rx_expected_seq: int | None = None
         self._stop = threading.Event()
@@ -374,6 +377,7 @@ class Link:
         if self._started:
             raise LinkError("link already started")
         self._started = True
+        self.started_ns = self.clock.monotonic_ns()
         self._reader = threading.Thread(target=self._reader_main, name="cpctl-reader", daemon=True)
         self._reader.start()
         if heartbeat:
@@ -394,6 +398,7 @@ class Link:
             return
         self._closed = True
         if send_stop and self._started and self.error is None:
+            self.pause_heartbeat()  # nothing may follow STOP on the wire
             try:
                 self.request(Stop(StopReason.USER), timeout_s=0.15)
             except KeyboardInterrupt:
@@ -535,9 +540,14 @@ class Link:
             return self._send_locked(msg.TYPE, msg.encode(), msg)
 
     # -------------------------------------------------------------- receive
-    def subscribe(self) -> Subscription:
+    def subscribe(self, replay: bool = False) -> Subscription:
+        """New receive queue. With replay=True it is pre-loaded with the last non-telemetry frames (events, LOG,
+        INFO, decode errors) so a late subscriber still sees what happened at connect time."""
         sub = Subscription(self)
         with self._subs_lock:
+            if replay:
+                for ev in self._history:
+                    sub.queue.put(ev)
             self._subs.append(sub)
         return sub
 
@@ -622,6 +632,8 @@ class Link:
 
         ev = RxEvent(t_ns, frame, msg, err)
         with self._subs_lock:
+            if not isinstance(msg, (Telemetry, Ack, Nack)):
+                self._history.append(ev)
             subs = list(self._subs)
         for s in subs:
             s.queue.put(ev)
