@@ -59,7 +59,7 @@ class SimConfig:
     calibrated: bool = True
     calib_time_s: float = 0.2
     vbat_drive_mv: int = 7800
-    vbat_logic_mv: int = 5000
+    vbat_logic_mv: int = 7600
     vbat_drive_gain: float = 1.0       # reported = true * gain (models a wrong ADC scale)
     vbat_logic_gain: float = 1.0
     reboot_after_s: float | None = None

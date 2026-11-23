@@ -19,9 +19,20 @@
  * integration anti-windup, a settle latch with deadband (no hum at target), minimum effective duty,
  * duty limit, and an "outward" guard that never drives further out beyond the soft limits.
  *
+ * Motion / progress estimation (noise tolerant): the median-of-3 ADC samples are averaged over blocks
+ * of motion_block_ms (default 50 ms = 10 samples). All "is it moving" decisions use block averages:
+ *   - progress (closed loop): the block-averaged |target - position| (ADC counts) dropped by at least
+ *     progress_delta_adc below its best value since the drive started / the target changed. Noise can
+ *     only lower the best value by about its own amplitude, so it cannot reset the timer for ever.
+ *   - still (calibration): |block average now - block average cal_still_ms earlier| < cal_still_delta_adc.
+ *   Host-tested tolerance (sim plant, uniform raw noise): +-32 counts. [NOT MEASURED] on the real pot.
+ *
  * Protections (latched in fault flags, using the CP_FAULT_* bits of cp_proto.h):
- *   - CP_FAULT_STEER_STALL: |drive| >= stall_duty while the ADC moves less than stall_delta_adc
- *     for stall_ms -> drive cut.
+ *   - CP_FAULT_STEER_STALL: ANY non-zero drive without progress for stall_ms (|drive| >= stall_duty)
+ *     or stall_low_ms (smaller duty) -> drive cut. Within give_up_band of the target the loop settles
+ *     instead (no fault, no hum). Additionally a cumulative budget: every driven ms adds 1 ms, every
+ *     count of progress earns back budget_credit_ms_per_100adc/100 ms, idle time drains it 1:1;
+ *     more than drive_budget_ms -> STALL. Bounds the drive time against a jam whatever the target does.
  *   - CP_FAULT_STEER_ADC_RANGE: (calibrated only) filtered ADC near a rail or far outside the
  *     calibrated end stops for range_persist_ms -> drive cut (broken potentiometer wire).
  *   - CP_FAULT_STEER_CALIB_FAILED: calibration failed (not set for an aborted calibration).
@@ -29,9 +40,11 @@
  * Calibration state machine (cp_steering_start_calibration):
  *   SETTLE -> leg POS (+cal_duty until still) -> PAUSE -> leg NEG (-cal_duty until still) -> PAUSE
  *   -> leg POS again -> checks -> CENTRE (closed loop to 0) -> done.
- *   "Still" = filtered ADC changed less than cal_still_delta_adc for cal_still_ms. Each leg has
- *   cal_timeout_ms. The end stops are taken from the last two legs, so a direction that is dead
- *   cannot produce a half-travel calibration. Failure codes: cp_steer_cal_result_t.
+ *   "Still" = see above (block averages). Each leg has cal_timeout_ms. The end stops are taken from
+ *   the last two legs, so a direction that is dead cannot produce a half-travel calibration.
+ *   Failure codes: cp_steer_cal_result_t. A failed (not aborted) re-calibration latches
+ *   CP_FAULT_STEER_CALIB_FAILED and the event, and keeps the previous good calibration in RAM
+ *   (the same state a reboot would load from NVS).
  */
 #ifndef CP_STEERING_H
 #define CP_STEERING_H
@@ -85,20 +98,26 @@ typedef struct {
     uint16_t give_up_band_permille;    /* settle anyway when this close and not moving, default 40 */
     uint16_t give_up_ms;               /* default 250 */
     /* stall */
-    uint16_t stall_duty_permille;      /* default 250 */
-    uint16_t stall_delta_adc;          /* default 10 */
+    uint16_t stall_duty_permille;      /* above it the no-progress timeout is stall_ms, default 250 */
+    uint16_t stall_delta_adc;          /* DEPRECATED, ignored (progress_delta_adc replaces it) */
     uint16_t stall_ms;                 /* default 500 */
     /* broken wire */
     uint16_t range_excursion_adc;      /* beyond calibrated stops by this = fault, default 200 */
     uint16_t range_persist_ms;         /* default 50 */
     /* calibration */
     uint16_t cal_duty_permille;        /* default 250 [NOT MEASURED] */
-    uint16_t cal_still_delta_adc;      /* default 6 */
-    uint16_t cal_still_ms;             /* default 300 */
+    uint16_t cal_still_delta_adc;      /* block-average net movement over cal_still_ms, default 20 */
+    uint16_t cal_still_ms;             /* default 300 (<= 7 blocks; motion_block_ms is raised if needed) */
     uint16_t cal_timeout_ms;           /* per leg, default 4000 */
     uint16_t cal_min_move_adc;         /* a leg "moved" when it changed more than this, default 30 */
     uint16_t cal_pause_ms;             /* between legs, default 150 */
     uint16_t cal_center_timeout_ms;    /* default 2000 */
+    /* progress supervision (see the header comment) */
+    uint16_t stall_low_ms;             /* no-progress timeout below stall_duty, default 1500 */
+    uint16_t progress_delta_adc;       /* net error reduction counted as progress, default 15 */
+    uint16_t motion_block_ms;          /* ADC block average length, default 50 */
+    uint16_t drive_budget_ms;          /* cumulative drive-without-progress budget, default 3000 */
+    uint16_t budget_credit_ms_per_100adc; /* budget earned per 100 counts of progress, default 200 */
 } cp_steering_config_t;
 
 typedef enum {
@@ -160,6 +179,20 @@ typedef struct {
     /* time */
     bool have_last;
     uint32_t last_ms;
+    /* block averages of the median-filtered ADC */
+    uint16_t last_med;
+    float blk_sum;
+    uint16_t blk_n;
+    uint32_t blk_start_ms;
+    float blk_hist[8];         /* [0] = newest completed block */
+    uint8_t blk_valid;         /* completed blocks in blk_hist since the last reset (<= 8) */
+    bool blk_new;              /* a block completed in this update */
+    /* progress supervision */
+    bool prog_active;
+    float prog_best;           /* best |target - position| in ADC counts since the drive started */
+    uint32_t prog_ms;          /* time of the last progress */
+    int16_t prog_target;
+    uint32_t budget_ms;        /* cumulative drive-without-progress */
 } cp_steering_t;
 
 void cp_steering_config_default(cp_steering_config_t *cfg);

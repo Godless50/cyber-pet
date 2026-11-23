@@ -351,7 +351,7 @@ static void test_heartbeat_loss_in_every_state(void)
     while (now - t_hb < 250) {
         tick_dt(1);
     }
-    CHECK_EQ(OUT.esc_pulse_us, 1470); /* braking at 250 ms */
+    CHECK_EQ(OUT.esc_pulse_us, 1350); /* braking at 250 ms */
     tick_dt(1);
     CHECK_EQ(OUT.esc_pulse_us, 1500);
 }
@@ -920,6 +920,145 @@ static void test_time_wrap_motion_and_loss(void)
     CHECK_EQ(cp_sup_state(&S), CP_STATE_ESTOP);
 }
 
+/* ---------------- review regressions ---------------- */
+
+/* Item 6: a short drive-pack dip (ESC browns out, firmware sees 4 V for 60 ms) forces a new neutral hold. */
+static void test_review_drive_dip_forces_rearm(void)
+{
+    setup(0);
+    boot_ready();
+    CHECK_ACK(motion(800, 0, 2000));
+    run(300, true);
+    CHECK(OUT.esc_pulse_us > 1500);
+    drive_mv = 4000;
+    run(60, true);
+    drive_mv = 8000;
+    run(20, true);
+    CHECK_EQ(OUT.esc_pulse_us, 1500);
+    CHECK((cp_sup_flags(&S) & CP_FLAG_ESC_ARMED) == 0);
+    CHECK_NACK(motion(100, 0, 100), CP_NACK_NOT_READY);
+    uint32_t t_back = now;
+    while (now - t_back < 2900) {
+        run(5, true);
+        CHECK_EQ(OUT.esc_pulse_us, 1500);
+    }
+    run(300, true);
+    CHECK((cp_sup_flags(&S) & CP_FLAG_ESC_ARMED) != 0);
+    CHECK_ACK(motion(100, 0, 100));
+}
+
+/* Item 11: whole-system fuzz with the reviewer's invariants. */
+static void fuzz_invariants(cp_reverse_mode_t rm, uint32_t seed)
+{
+    cp_sup_config_t c;
+    cp_sup_config_default(&c);
+    c.throttle.reverse_mode = rm;
+    setup_cfg(&c, 0xFFFF0000u);
+    load_cal();
+    uint32_t rng = seed;
+    uint32_t last_hb = 0;
+    bool hb_seen = false;
+    uint32_t motion_end = now;
+    bool motion_any = false;
+    uint32_t drive_present_since = now;
+    bool drive_was_absent = false;
+    int last_sign = 0;
+    uint32_t neutral_start = now;
+    bool in_neutral = true;
+    int fails = 0;
+#define INV(cond, ...)                                                                   \
+    do {                                                                                 \
+        if (!(cond)) {                                                                   \
+            if (fails++ < 5) {                                                           \
+                fprintf(stderr, "rm %d t=%u: ", (int)rm, now);                           \
+                fprintf(stderr, __VA_ARGS__);                                            \
+                fprintf(stderr, "\n");                                                   \
+            }                                                                            \
+        }                                                                                \
+    } while (0)
+    for (int step = 0; step < 150000 && fails < 20; step++) {
+        int op = test_rand_range(&rng, 0, 999);
+        if (op < 250) {
+            hb();
+            last_hb = now;
+            hb_seen = true;
+        } else if (op < 400) {
+            int16_t th = (int16_t)test_rand_range(&rng, -1000, 1000);
+            int16_t st = (int16_t)test_rand_range(&rng, -1000, 1000);
+            uint16_t d = (uint16_t)test_rand_range(&rng, 1, 2000);
+            if (test_rand_range(&rng, 0, 3) == 0) {
+                st = 0;
+            }
+            if (motion(th, st, d).kind == CP_REPLY_ACK) {
+                motion_end = now + d;
+                motion_any = true;
+            }
+        } else if (op < 410) {
+            stop(0);
+        } else if (op < 430) {
+            service(CP_SVC_SET_THROTTLE_LIMIT, test_rand_range(&rng, 0, 1000));
+        } else if (op < 435) {
+            service(CP_SVC_CLEAR_FAULT, 0);
+        } else if (op < 437) {
+            service(CP_SVC_STEER_CALIBRATE, 0);
+        } else if (op < 439) {
+            drive_mv = (uint32_t)test_rand_range(&rng, 0, 8600);
+        } else if (op < 441) {
+            drive_mv = 8000;
+        }
+        uint32_t dt = (uint32_t)test_rand_range(&rng, 1, 12);
+        if (test_rand_range(&rng, 0, 2000) == 0) {
+            dt = (uint32_t)test_rand_range(&rng, 100, 600); /* control task delayed */
+        }
+        tick_dt(dt);
+        if (cp_batt_absent(&S.drive_batt)) {
+            drive_was_absent = true;
+            drive_present_since = now;
+        } else if (drive_was_absent) {
+            drive_was_absent = false;
+            drive_present_since = now;
+        }
+        int p = OUT.esc_pulse_us;
+        int off = p - 1500;
+        int lim_span = 500 * cp_sup_throttle_limit(&S) / 1000;
+        bool brake_pulse = rm == CP_REVERSE_DOUBLE_TAP && off < 0 && -off <= 150;
+        INV(p >= 1000 && p <= 2000 && abs(off) <= 150, "pulse %d out of the ceiling", p);
+        INV(abs(off) <= lim_span || brake_pulse, "pulse %d exceeds the limit span %d", p, lim_span);
+        INV(!(hb_seen && now - last_hb > 250 && off != 0), "pulse %d with heartbeat %u ms old", p, now - last_hb);
+        INV(!(cp_sup_faults(&S) && off != 0), "pulse %d in FAULT", p);
+        INV(!((cp_sup_flags(&S) & (CP_FLAG_DRIVE_BATT_CUTOFF | CP_FLAG_LOGIC_BATT_CUTOFF)) && off != 0),
+            "pulse %d in cutoff", p);
+        INV(!((cp_sup_flags(&S) & CP_FLAG_STEER_CALIBRATING) && off != 0), "pulse %d while calibrating", p);
+        INV(!(rm == CP_REVERSE_DISABLED && off < 0), "reverse pulse %d with reverse disabled", p);
+        INV(!(off != 0 && (!motion_any || (int32_t)(now - motion_end) > 262)), "pulse %d %d ms after expiry", p,
+            (int)(now - motion_end));
+        INV(!(off != 0 && now - drive_present_since < 3000 && step > 1000), "pulse %d %u ms after pack back", p,
+            now - drive_present_since);
+        int sg = (off > 0) - (off < 0);
+        if (sg == 0) {
+            if (!in_neutral) {
+                in_neutral = true;
+                neutral_start = now;
+            }
+        } else {
+            INV(!(rm == CP_REVERSE_DIRECT && last_sign != 0 && sg != last_sign && now - neutral_start < 250),
+                "direction flip after %u ms neutral", now - neutral_start);
+            in_neutral = false;
+            last_sign = sg;
+        }
+    }
+#undef INV
+    CHECK_EQ(fails, 0);
+}
+
+static void test_review_property_invariants(void)
+{
+    fuzz_invariants(CP_REVERSE_DIRECT, 0xC0FFEEu);
+    fuzz_invariants(CP_REVERSE_DOUBLE_TAP, 0xBEEF1u);
+    fuzz_invariants(CP_REVERSE_DISABLED, 0x1234567u);
+    fuzz_invariants(CP_REVERSE_DIRECT, 0x77777u);
+}
+
 int main(void)
 {
     RUN(test_boot_and_arming);
@@ -941,5 +1080,7 @@ int main(void)
     RUN(test_event_queue_overflow_counts);
     RUN(test_property_random_frames);
     RUN(test_time_wrap_motion_and_loss);
+    RUN(test_review_drive_dip_forces_rearm);
+    RUN(test_review_property_invariants);
     return test_summary("test_supervisor");
 }

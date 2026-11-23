@@ -40,6 +40,7 @@ from cpctl.protocol import (  # noqa: E402
     STEER_POS_UNKNOWN, Ack, Event, EventId, Fault, Flag, Info, Log, MotionCmd, Nack, NackReason, Service,
     ServiceOp, State, Stop, StopReason,
 )
+from cpctl.analysis import events as log_events, telemetry as log_telemetry  # noqa: E402
 from cpctl.recorder import read_records  # noqa: E402
 from cpctl.scenarios import ensure_ready, wait_telemetry  # noqa: E402
 from cpctl.session import open_session  # noqa: E402
@@ -402,7 +403,7 @@ def test_cli_drive_log(shared, tmp_path):
             cwd=tmp_path)
     assert r.returncode == 0, (r.stdout, r.stderr)
     recs = read_records(str(log))
-    tel = [x for x in recs if x.get("rec") == "frame" and x.get("dir") == "rx" and x.get("type_name") == "TELEMETRY"]
+    tel = log_telemetry(recs)
     assert any(x["state"] == State.MOVING and x["esc_pulse_us"] > 1500 and x["steer_target_permille"] == 200
                for x in tel), "drive did not produce MOVING telemetry"
     assert recs[0]["rec"] == "header" and recs[0]["device_info"] is not None
@@ -598,17 +599,6 @@ def test_battery_cutoff_inhibits_motion_but_not_steering(s3_factory, which):
         wait_tel(link, lambda t: t.esc_pulse_us > 1500, 1.5)
 
 
-@pytest.mark.xfail(strict=True, reason="MISMATCH cpctl vs firmware: cpctl/sim.py SimConfig.vbat_logic_mv=5000 and the README "
-                   "(`test battery --logic-v 5.0`) treat 5.0 V as a healthy logic battery, but the spec (5.3, line 185: "
-                   "2S LiPo) and the firmware defaults (Kconfig CP_VBAT_LOGIC_CUTOFF_MV=6600) cut motion off below 6.6 V")
-def test_cpctl_example_logic_voltage_5v_is_healthy(s3_factory):
-    s3 = s3_factory("--logic-mv", "5000")
-    with session(s3.port) as link:
-        ready(link)
-        time.sleep(3.5)
-        assert link.request(MotionCmd(100, 0, 300)).ok
-
-
 def test_cli_battery_scenario(s3_factory, tmp_path):
     s3 = s3_factory("--drive-mv", "8400", "--logic-mv", "7600")
     out = tmp_path / "bat"
@@ -674,10 +664,11 @@ def test_reboot_while_connected_keeps_seq_bookkeeping_clean(s3_factory):
     with session(s3.port) as link:
         ready(link)
         gaps = link.stats.seq_gap_events
+        boots = link.stats.boot_events
         s3.cmd("reboot")
         event(link, EventId.BOOT, 3.0, link.clock.monotonic_ns())
         time.sleep(0.5)
-        assert link.stats.boot_events == 1
+        assert link.stats.boot_events == boots + 1
         assert link.stats.seq_gap_events == gaps, "cpctl counted a SEQ gap that is just the S3 restarting its counter"
 
 
@@ -707,8 +698,7 @@ def test_cli_hb_loss_scenario_distribution(shared, tmp_path):
         nxt = next((t for t in esc if t > t0), None)
         assert nxt is not None
         truth.append((nxt - t0) / 1e6)
-    lost = [e for e in recs if e.get("rec") == "frame" and e.get("dir") == "rx" and e.get("type_name") == "EVENT"
-            and e.get("event_id") == EventId.HEARTBEAT_LOST]
+    lost = [e for e in log_events(recs) if e["event_id"] == EventId.HEARTBEAT_LOST]
     assert len(lost) == 20, f"expected one HEARTBEAT_LOST per trial, got {len(lost)}"
     assert max(truth) <= 300.0
     line1 = stats_line(stops)

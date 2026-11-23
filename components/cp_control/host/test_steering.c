@@ -489,6 +489,197 @@ static void test_calibration_across_time_wrap(void)
     CHECK(R.now < 100000u); /* really wrapped */
 }
 
+/* ---------------- review regressions ---------------- */
+
+/* Tracks, from the TRUE plant position, how long the motor has been driven without net progress
+ * towards the commanded target (progress = |error| improved by >= 30 counts below its best). */
+typedef struct {
+    float best;
+    uint32_t driven_ms;
+    uint32_t worst_ms;
+    int16_t target;
+} truth_t;
+
+static void truth_reset(truth_t *t)
+{
+    t->best = 1e9f;
+    t->driven_ms = 0;
+    t->target = 32767;
+}
+
+static void truth_step(truth_t *t, int16_t drive)
+{
+    float want = cp_steering_pos_to_adc(&R.st, (float)cp_steering_target(&R.st));
+    float e = fabsf_local(R.plant.pos - want);
+    if (cp_steering_target(&R.st) != t->target) {
+        t->target = cp_steering_target(&R.st);
+        t->best = e;
+        t->driven_ms = 0;
+    }
+    if (e <= t->best - 30.0f) {
+        t->best = e;
+        t->driven_ms = 0;
+    }
+    if (drive != 0) {
+        t->driven_ms += 5;
+        if (t->driven_ms > t->worst_ms) {
+            t->worst_ms = t->driven_ms;
+        }
+    }
+}
+
+/* Item 1: errors between the give-up band and stall_duty/kp used to drive a jammed motor forever. */
+static void test_review_stall_no_dead_band(void)
+{
+    const struct {
+        int16_t target;
+        bool jam;
+        float friction;
+    } cases[] = {{60, true, 80}, {80, true, 80}, {80, false, 260}, {45, true, 80}, {200, false, 400}};
+    for (unsigned k = 0; k < sizeof(cases) / sizeof(cases[0]); k++) {
+        rig_init(2000.0f, 800.0f, 3200.0f, 1, true, 1000);
+        load_cal(800.0f, 3200.0f, 1);
+        rig_run(500);
+        R.plant.jammed = cases[k].jam;
+        R.plant.friction_duty = cases[k].friction;
+        cp_steering_set_target(&R.st, cases[k].target);
+        truth_t tr;
+        truth_reset(&tr);
+        tr.worst_ms = 0;
+        uint32_t driven_total = 0;
+        for (int i = 0; i < 60000 / 5; i++) {
+            rig_tick(true);
+            truth_step(&tr, R.drive);
+            if (R.drive != 0) {
+                driven_total += 5;
+            }
+        }
+        if (tr.worst_ms > 2000) {
+            fprintf(stderr, "case %u: driven %u ms without progress (total %u ms), faults 0x%x\n", k, tr.worst_ms,
+                    driven_total, cp_steering_faults(&R.st));
+        }
+        CHECK(tr.worst_ms <= 2000);
+        CHECK(driven_total <= 3500);
+    }
+}
+
+/* Item 1 property: random targets, jams, friction and noise: never driven long without progress. */
+static void test_review_property_no_drive_without_progress(void)
+{
+    uint32_t rng = 0x5EED5u;
+    for (int run = 0; run < 60; run++) {
+        int pol = test_rand_range(&rng, 0, 1) ? 1 : -1;
+        rig_init((float)test_rand_range(&rng, 900, 3100), 800.0f, 3200.0f, pol, test_rand_range(&rng, 0, 1) != 0,
+                 test_rand(&rng));
+        sim_plant_set_noise(&R.plant, (float)test_rand_range(&rng, 0, 32), test_rand(&rng) | 1u);
+        R.plant.friction_duty = (float)test_rand_range(&rng, 40, 450);
+        load_cal(800.0f, 3200.0f, pol);
+        truth_t tr;
+        truth_reset(&tr);
+        tr.worst_ms = 0;
+        for (int step = 0; step < 4000; step++) { /* 20 s */
+            int op = test_rand_range(&rng, 0, 999);
+            if (op < 6) {
+                cp_steering_set_target(&R.st, (int16_t)test_rand_range(&rng, -1000, 1000));
+            } else if (op < 8) {
+                R.plant.jammed = !R.plant.jammed;
+            } else if (op < 9 && cp_steering_faults(&R.st) != 0u) {
+                cp_steering_clear_faults(&R.st, R.now);
+            }
+            rig_tick(true);
+            truth_step(&tr, R.drive);
+        }
+        if (tr.worst_ms > 3600) {
+            fprintf(stderr, "run %d: driven %u ms without progress\n", run, tr.worst_ms);
+        }
+        CHECK(tr.worst_ms <= 3600);
+        if (g_failures > 10) {
+            return;
+        }
+    }
+}
+
+/* Item 2: stall detection under ADC noise. */
+static void test_review_stall_trips_under_noise(void)
+{
+    const float noise[] = {2.0f, 16.0f, 32.0f};
+    for (unsigned k = 0; k < 3; k++) {
+        rig_init(2000.0f, 800.0f, 3200.0f, 1, true, 1000);
+        sim_plant_set_noise(&R.plant, noise[k], 0xABCDu + k);
+        load_cal(800.0f, 3200.0f, 1);
+        rig_run(500);
+        R.plant.jammed = true;
+        cp_steering_set_target(&R.st, 900);
+        uint32_t t0 = R.now, trip = 0;
+        for (int i = 0; i < 20000 / 5 && trip == 0; i++) {
+            rig_tick(true);
+            if (cp_steering_faults(&R.st) & CP_FAULT_STEER_STALL) {
+                trip = R.now - t0;
+            }
+        }
+        if (trip == 0 || trip > 1000) {
+            fprintf(stderr, "noise +-%.0f: stall after %u ms (0 = never)\n", (double)noise[k], trip);
+        }
+        CHECK(trip != 0 && trip <= 1000);
+    }
+}
+
+/* Item 2: calibration under ADC noise succeeds, pressing an end stop only briefly. */
+static void test_review_calibration_under_noise(void)
+{
+    const float noise[] = {2.0f, 16.0f, 32.0f};
+    for (unsigned k = 0; k < 3; k++) {
+        for (int pol = -1; pol <= 1; pol += 2) {
+            rig_init(2000.0f, 800.0f, 3200.0f, pol, true, 1000);
+            sim_plant_set_noise(&R.plant, noise[k], 0x1234u + k);
+            REQUIRE(cp_steering_start_calibration(&R.st, R.now));
+            uint32_t at_stop = 0;
+            for (int i = 0; i < 6000 && cp_steering_is_calibrating(&R.st); i++) {
+                rig_tick(true);
+                if (R.drive != 0 && (R.plant.pos >= R.plant.hi_stop || R.plant.pos <= R.plant.lo_stop)) {
+                    at_stop += 5;
+                }
+            }
+            if (!cp_steering_is_calibrated(&R.st) || at_stop > 1500) {
+                fprintf(stderr, "noise +-%.0f pol %d: result %u, at end stop %u ms\n", (double)noise[k], pol,
+                        cp_steering_last_cal_result(&R.st), at_stop);
+            }
+            CHECK(cp_steering_is_calibrated(&R.st));
+            CHECK(at_stop <= 1500); /* three legs, each pressing <= 500 ms */
+            cp_steer_cal_t cal;
+            if (cp_steering_get_calibration(&R.st, &cal)) {
+                CHECK(abs((int)cal.adc_lo - 800) <= 40 && abs((int)cal.adc_hi - 3200) <= 40);
+                CHECK_EQ(cal.polarity, pol);
+            }
+        }
+    }
+}
+
+/* Item 10: a failed re-calibration keeps the previous good calibration (fault + event still latched). */
+static void test_review_failed_recal_keeps_previous(void)
+{
+    rig_init(2000.0f, 800.0f, 3200.0f, 1, true, 0);
+    rig_calibrate();
+    check_cal_success(800.0f, 3200.0f, 1);
+    cp_steer_cal_t before;
+    REQUIRE(cp_steering_get_calibration(&R.st, &before));
+    R.plant.motor_disconnected = true;
+    rig_calibrate();
+    int32_t arg = -1;
+    CHECK(find_event(CP_EVT_STEER_CALIB_FAILED, &arg));
+    CHECK_EQ(arg, CP_STEER_CAL_NO_MOVEMENT);
+    CHECK((cp_steering_faults(&R.st) & CP_FAULT_STEER_CALIB_FAILED) != 0);
+    CHECK(cp_steering_is_calibrated(&R.st));
+    cp_steer_cal_t after;
+    CHECK(cp_steering_get_calibration(&R.st, &after));
+    CHECK_EQ(after.adc_lo, before.adc_lo);
+    CHECK_EQ(after.adc_hi, before.adc_hi);
+    CHECK_EQ(after.polarity, before.polarity);
+    CHECK(!cp_steering_take_cal_save(&R.st, &after));
+    rig_run(200);
+    CHECK_EQ(R.drive, 0); /* the fault still blocks the drive */
+}
+
 int main(void)
 {
     RUN(test_calibration_success_matrix);
@@ -509,5 +700,10 @@ int main(void)
     RUN(test_uncalibrated_never_drives);
     RUN(test_set_calibration_validation);
     RUN(test_calibration_across_time_wrap);
+    RUN(test_review_stall_no_dead_band);
+    RUN(test_review_property_no_drive_without_progress);
+    RUN(test_review_stall_trips_under_noise);
+    RUN(test_review_calibration_under_noise);
+    RUN(test_review_failed_recal_keeps_previous);
     return test_summary("test_steering");
 }

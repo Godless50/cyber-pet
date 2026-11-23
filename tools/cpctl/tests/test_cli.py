@@ -77,7 +77,7 @@ def test_drive_resends_motion_cmd_every_second_with_shrinking_duration_and_ends_
 
 def test_test_battery_writes_log_and_summary_with_device_info(tmp_path, capsys):
     out = tmp_path / "o"
-    rc = main(["--port", "sim", "test", "battery", "--out-dir", str(out), "--drive-v", "7.8", "--logic-v", "5,0"])
+    rc = main(["--port", "sim", "test", "battery", "--out-dir", str(out), "--drive-v", "7.8", "--logic-v", "7,6"])
     assert rc == 0
     files = sorted(os.listdir(out))
     assert any(f.endswith(".jsonl") for f in files) and any(f.endswith(".summary.json") for f in files)

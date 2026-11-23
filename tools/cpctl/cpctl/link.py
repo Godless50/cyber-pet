@@ -598,9 +598,15 @@ class Link:
             self.stats.decode_errors += 1
 
         is_boot = isinstance(msg, Event) and msg.event_id == EventId.BOOT
+        # After a reboot the S3 restarts SEQ at 0 and sends INFO (SEQ 0) first, then EVENT BOOT (SEQ 1).
+        is_restart_info = (type(msg).__name__ == "Info" and frame.seq == 0
+                           and self._rx_expected_seq not in (None, 0))
         if is_boot:
             self.stats.boot_events += 1
+        if is_restart_info or (is_boot and frame.seq != self._rx_expected_seq):
             self._rx_expected_seq = None  # the S3 restarted its SEQ counter
+        if self._rx_expected_seq is None:
+            pass
         elif self._rx_expected_seq is not None and frame.seq != self._rx_expected_seq:
             missing = (frame.seq - self._rx_expected_seq) & 0xFF
             if missing > 200:  # duplicate / backwards step, not a loss

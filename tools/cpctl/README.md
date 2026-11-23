@@ -58,7 +58,7 @@ python -m cpctl ports
 ```
 python -m cpctl --port sim info
 python -m cpctl --port sim monitor --seconds 3
-python -m cpctl --port sim test battery --drive-v 7.8 --logic-v 5.0
+python -m cpctl --port sim test battery --drive-v 7.8 --logic-v 7.6
 ```
 
 Результаты имитатора ничего не доказывают про железо.
@@ -142,7 +142,7 @@ python -m cpctl --port COM5 drive --throttle 100 --steer 0 --ms 3000
 ### test battery
 
 Измеряйте мультиметром без нагрузки на аккумуляторе, который реально подключён к плате. Для поправки с учётом смещения
-сделайте два замера при разном напряжении: `--points 2`. Без вопросов: `--drive-v 7.84 --logic-v 5.02`.
+сделайте два замера при разном напряжении: `--points 2`. Без вопросов: `--drive-v 7.84 --logic-v 7.62`.
 Поправка: `новый_масштаб = старый_масштаб × gain_trim`.
 
 ## 5. Журнал (JSONL)

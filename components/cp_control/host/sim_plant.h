@@ -30,5 +30,7 @@ typedef struct {
 void sim_plant_init(sim_plant_t *p, float start, float lo_stop, float hi_stop, int polarity);
 void sim_plant_step(sim_plant_t *p, float dt_s, int16_t duty_permille);
 uint16_t sim_plant_adc(sim_plant_t *p);
+/* Sets the uniform ADC noise amplitude (+- counts) and reseeds the noise generator. */
+void sim_plant_set_noise(sim_plant_t *p, float amplitude_counts, uint32_t seed);
 
 #endif

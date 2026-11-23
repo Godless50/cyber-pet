@@ -115,7 +115,7 @@ BAT = dict(window_ms=300)
 
 
 def test_battery_sim_pass_and_gain_error_fails(tmp_path):
-    kw = {**BAT, "preset": {"drive": [7.80], "logic": [5.00]}}
+    kw = {**BAT, "preset": {"drive": [7.80], "logic": [7.60]}}
     r, _, _ = run(tmp_path, "battery", runner_kw=kw)
     assert r["pass"] and r["max_abs_diff_v"] == 0.0
     r, _, _ = run(tmp_path, "battery", SimConfig(vbat_drive_gain=1.03, **FAST), kw)

@@ -177,7 +177,8 @@ not calibrated for a steering request), 6 INHIBITED (ESTOP, FAULT or battery cut
 ## 3. Behaviour rules
 
 - SEQ is one counter per sender per link, shared by all frame types; it restarts at 0 after a reboot.
-- The S3 sends EVENT BOOT and INFO unprompted once after start-up, on every link.
+- The S3 sends INFO (SEQ 0) and then EVENT BOOT unprompted once after start-up, on every link. A receiver
+  resets its SEQ expectation on either of them.
 - ESTOP is left automatically when heartbeats resume (state returns to IDLE, EVENT HEARTBEAT_RESTORED);
   the interrupted motion is never resumed.
 - STOP is always executed and ACKed, in every state including ESTOP and FAULT.

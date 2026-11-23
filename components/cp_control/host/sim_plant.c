@@ -86,3 +86,9 @@ uint16_t sim_plant_adc(sim_plant_t *p)
     }
     return (uint16_t)(v + 0.5f);
 }
+
+void sim_plant_set_noise(sim_plant_t *p, float amplitude_counts, uint32_t seed)
+{
+    p->noise = amplitude_counts < 0.0f ? -amplitude_counts : amplitude_counts;
+    p->rng = seed != 0u ? seed : 0x12345678u;
+}

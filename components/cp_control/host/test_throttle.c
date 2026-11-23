@@ -206,9 +206,9 @@ static void test_reverse_double_tap(void)
         now += 5;
         trace[i] = cp_throttle_update(&th, now, false);
     }
-    /* brake: -300 permille of limit 200 -> -30 us for 150 ms (30 ticks) */
+    /* brake: dt_brake_us = 150 us below neutral for 150 ms (30 ticks), independent of the limit */
     for (int i = 0; i < 30; i++) {
-        CHECK_EQ(trace[i], 1470);
+        CHECK_EQ(trace[i], 1350);
     }
     for (int i = 30; i < 60; i++) {
         CHECK_EQ(trace[i], 1500); /* 150 ms neutral */
@@ -242,7 +242,7 @@ static void test_reverse_double_tap(void)
     for (int i = 0; i < 500; i++) {
         now += 5;
         uint16_t p = cp_throttle_update(&th, now, false);
-        if (phase == 0 && p == 1470) {
+        if (phase == 0 && p == 1350) {
             phase = 1;
             brake_start = now;
         } else if (phase == 1 && p == 1500) {
@@ -253,7 +253,7 @@ static void test_reverse_double_tap(void)
             rev_start = now;
         }
         if (phase == 1) {
-            CHECK_EQ(p, 1470);
+            CHECK_EQ(p, 1350);
         }
         if (phase == 2) {
             CHECK_EQ(p, 1500);
@@ -268,11 +268,11 @@ static void test_reverse_double_tap(void)
     cp_throttle_set_target(&th, 1000);
     run_ms(2000, false);
     cp_throttle_set_target(&th, -1000);
-    for (int i = 0; i < 200 && cp_throttle_pulse(&th) != 1470; i++) {
+    for (int i = 0; i < 200 && cp_throttle_pulse(&th) != 1350; i++) {
         now += 5;
         cp_throttle_update(&th, now, false);
     }
-    CHECK_EQ(cp_throttle_pulse(&th), 1470);
+    CHECK_EQ(cp_throttle_pulse(&th), 1350);
     CHECK(!cp_throttle_is_neutral(&th));
     cp_throttle_set_target(&th, 0);
     now += 5;
@@ -347,7 +347,7 @@ static void test_property_ceiling_never_exceeded(void)
         c.accel_permille_per_s = (uint16_t)test_rand_range(&rng, 0, 60000);
         c.decel_permille_per_s = (uint16_t)test_rand_range(&rng, 0, 60000);
         c.reverse_mode = (cp_reverse_mode_t)test_rand_range(&rng, 0, 3);
-        c.dt_brake_permille = (uint16_t)test_rand_range(&rng, 0, 2000);
+        c.dt_brake_us = (uint16_t)test_rand_range(&rng, 0, 2000);
         c.dir_change_neutral_ms = (uint16_t)test_rand_range(&rng, 0, 500);
         uint32_t t0 = test_rand(&rng);
         setup(&c, t0);
@@ -371,9 +371,15 @@ static void test_property_ceiling_never_exceeded(void)
             bool inhibit = test_rand_range(&rng, 0, 20) == 0;
             int32_t p = cp_throttle_update(&th, now, inhibit);
             int32_t lim_span = (int32_t)th.cfg.span_us * cp_throttle_get_limit(&th) / 1000;
+            bool brake = th.phase == CP_TH_PHASE_DT_BRAKE;
             CHECK(p >= 1000 && p <= 2000);
             CHECK(abs(p - (int32_t)neutral) <= ceil_span);
-            CHECK(abs(p - (int32_t)neutral) <= lim_span);
+            if (brake) {
+                /* the brake pulse is bounded by its own us option (and the ceiling), not by the limit */
+                CHECK(p <= (int32_t)neutral && (int32_t)neutral - p <= (int32_t)cp_throttle_brake_us(&th));
+            } else {
+                CHECK(abs(p - (int32_t)neutral) <= lim_span);
+            }
             CHECK(cp_throttle_get_limit(&th) <= cp_throttle_get_ceiling(&th));
             CHECK(cp_throttle_get_ceiling(&th) <= 1000);
             if (!cp_throttle_is_armed(&th) || inhibit) {
@@ -384,6 +390,178 @@ static void test_property_ceiling_never_exceeded(void)
             }
         }
     }
+}
+
+/* ---------------- review regressions ---------------- */
+
+/* Item 5: SET_THROTTLE_LIMIT 0 must not bypass the direction-change dwell. */
+static void test_review_limit_zero_keeps_dwell(void)
+{
+    setup(NULL, 0);
+    arm();
+    cp_throttle_set_target(&th, 1000);
+    run_ms(1500, false);
+    CHECK_EQ(cp_throttle_pulse(&th), 1600);
+    cp_throttle_set_limit(&th, 0);
+    now += 5;
+    CHECK_EQ(cp_throttle_update(&th, now, false), 1500);
+    uint32_t t_neutral = now;
+    run_ms(100, false); /* limit 0 for a while: nothing may evolve */
+    CHECK_EQ(cp_throttle_applied(&th), 0);
+    cp_throttle_set_limit(&th, 200);
+    cp_throttle_set_target(&th, -1000);
+    uint32_t first_rev = 0;
+    for (int i = 0; i < 200 && first_rev == 0; i++) {
+        now += 5;
+        if (cp_throttle_update(&th, now, false) < 1500) {
+            first_rev = now;
+        }
+    }
+    if (first_rev == 0 || first_rev - t_neutral < 250) {
+        fprintf(stderr, "reverse %u ms after neutral (need >= 250)\n", first_rev - t_neutral);
+    }
+    CHECK(first_rev != 0 && first_rev - t_neutral >= 250);
+    /* Same direction after limit 0 -> limit: ramps from zero again (no stored applied value). */
+    setup(NULL, 0);
+    arm();
+    cp_throttle_set_target(&th, 1000);
+    run_ms(1500, false);
+    cp_throttle_set_limit(&th, 0);
+    run_ms(100, false);
+    cp_throttle_set_limit(&th, 200);
+    now += 5;
+    uint16_t p = cp_throttle_update(&th, now, false);
+    CHECK(p <= 1501); /* restarts the accel ramp at 0 instead of jumping to full */
+}
+
+/* Item 12: after the target drops to 0 the pulse is neutral within the ramp-down bound even when
+ * the updates are late (control task stall). */
+static void test_review_ramp_down_bounded_with_gaps(void)
+{
+    setup(NULL, 0);
+    arm();
+    cp_throttle_set_target(&th, 1000);
+    run_ms(1500, false);
+    cp_throttle_set_target(&th, 0);
+    now += 200; /* one late update (stall) */
+    cp_throttle_update(&th, now, false);
+    now += 60;
+    CHECK_EQ(cp_throttle_update(&th, now, false), 1500); /* 260 ms > 250 ms ramp-down bound */
+}
+
+/* Pulse-level dwell: an output pulse of opposite sign needs >= dwell ms of exact neutral pulses. */
+static void test_review_property_pulse_dwell(void)
+{
+    uint32_t rng = 0xD3311u;
+    for (int run = 0; run < 200; run++) {
+        cp_throttle_config_t c;
+        cp_throttle_config_default(&c);
+        c.dir_change_neutral_ms = (uint16_t)test_rand_range(&rng, 0, 600);
+        c.deadband_us = (uint16_t)test_rand_range(&rng, 0, 40);
+        setup(&c, test_rand(&rng));
+        arm();
+        int last_sign = 0;
+        uint32_t neutral_since = now;
+        bool in_neutral = true;
+        for (int step = 0; step < 4000; step++) {
+            int op = test_rand_range(&rng, 0, 99);
+            if (op < 20) {
+                cp_throttle_set_target(&th, (int16_t)test_rand_range(&rng, -1000, 1000));
+            } else if (op < 23) {
+                cp_throttle_stop(&th, now);
+            } else if (op < 30) {
+                cp_throttle_set_limit(&th, (uint16_t)test_rand_range(&rng, 0, 300));
+            }
+            now += (uint32_t)test_rand_range(&rng, 1, 15);
+            int off = (int)cp_throttle_update(&th, now, test_rand_range(&rng, 0, 50) == 0) - 1500;
+            int sg = (off > 0) - (off < 0);
+            if (sg == 0) {
+                if (!in_neutral) {
+                    in_neutral = true;
+                    neutral_since = now;
+                }
+            } else {
+                if (last_sign != 0 && sg != last_sign && now - neutral_since < c.dir_change_neutral_ms) {
+                    fprintf(stderr, "run %d: flip after %u ms neutral (dwell %u)\n", run, now - neutral_since,
+                            c.dir_change_neutral_ms);
+                    CHECK(false);
+                    return;
+                }
+                in_neutral = false;
+                last_sign = sg;
+            }
+        }
+    }
+}
+
+/* Item 9: the double-tap brake pulse is dt_brake_us below neutral, independent of the runtime limit,
+ * and bounded by the ceiling span and [1000, 2000]. */
+static void test_review_brake_pulse_in_us(void)
+{
+    const uint16_t limits[] = {20, 100, 200, 300};
+    for (unsigned k = 0; k < 4; k++) {
+        cp_throttle_config_t c;
+        cp_throttle_config_default(&c);
+        c.reverse_mode = CP_REVERSE_DOUBLE_TAP;
+        setup(&c, 0);
+        arm();
+        cp_throttle_set_limit(&th, limits[k]);
+        cp_throttle_set_target(&th, -500);
+        now += 5;
+        CHECK_EQ(cp_throttle_update(&th, now, false), 1500 - 150);
+        CHECK_EQ(cp_throttle_brake_us(&th), 150);
+    }
+    cp_throttle_config_t c;
+    cp_throttle_config_default(&c);
+    c.reverse_mode = CP_REVERSE_DOUBLE_TAP;
+    c.dt_brake_us = 400; /* above the ceiling span (150 us): clamped */
+    setup(&c, 0);
+    arm();
+    CHECK_EQ(cp_throttle_brake_us(&th), 150);
+    c.limit_ceiling_permille = 100;
+    c.dt_brake_us = 80;
+    setup(&c, 0);
+    arm();
+    CHECK_EQ(cp_throttle_brake_us(&th), 50); /* ceiling 100 permille of 500 us */
+    cp_throttle_set_target(&th, -1000);
+    now += 5;
+    CHECK_EQ(cp_throttle_update(&th, now, false), 1450);
+}
+
+/* Item 12: the maximum ramp-down time is an explicit config value and holds for any decel rate. */
+static void test_review_max_ramp_down_config(void)
+{
+    const uint16_t decels[] = {1, 500, 4000, 60000};
+    const uint16_t bounds[] = {250, 100, 1000};
+    for (unsigned b = 0; b < 3; b++) {
+        for (unsigned k = 0; k < 4; k++) {
+            cp_throttle_config_t c;
+            cp_throttle_config_default(&c);
+            c.decel_permille_per_s = decels[k];
+            c.max_ramp_down_ms = bounds[b];
+            c.limit_ceiling_permille = 1000;
+            c.limit_default_permille = 1000;
+            setup(&c, 0);
+            arm();
+            CHECK_EQ(cp_throttle_max_ramp_down_ms(&th), bounds[b]);
+            cp_throttle_set_target(&th, 1000);
+            run_ms(3000, false);
+            CHECK_EQ(cp_throttle_pulse(&th), 2000);
+            cp_throttle_set_target(&th, 0);
+            uint32_t t0 = now;
+            while (cp_throttle_pulse(&th) != 1500 && now - t0 < 5000) {
+                now += 5;
+                cp_throttle_update(&th, now, false);
+            }
+            CHECK(now - t0 <= bounds[b]);
+        }
+    }
+    cp_throttle_config_t c;
+    cp_throttle_config_default(&c);
+    c.max_ramp_down_ms = 0; /* 0 = derived from the decel rate */
+    c.decel_permille_per_s = 2000;
+    setup(&c, 0);
+    CHECK_EQ(cp_throttle_max_ramp_down_ms(&th), 500);
 }
 
 int main(void)
@@ -400,5 +578,10 @@ int main(void)
     RUN(test_disarm_rearm);
     RUN(test_time_wrap);
     RUN(test_property_ceiling_never_exceeded);
+    RUN(test_review_limit_zero_keeps_dwell);
+    RUN(test_review_ramp_down_bounded_with_gaps);
+    RUN(test_review_property_pulse_dwell);
+    RUN(test_review_brake_pulse_in_us);
+    RUN(test_review_max_ramp_down_config);
     return test_summary("test_throttle");
 }

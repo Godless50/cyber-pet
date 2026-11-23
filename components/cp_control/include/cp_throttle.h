@@ -10,10 +10,21 @@
  *   1. not armed           -> neutral (boot neutral hold >= arming_ms, ESC needs it to arm)
  *   2. inhibit             -> neutral immediately, no ramp, pending reverse sequence cancelled
  *   3. direction logic     -> slew-rate ramp (accel / faster decel), neutral dwell on sign flip,
- *                             reverse policy (direct / double tap / disabled)
+ *                             reverse policy (direct / double tap / disabled). Runtime limit 0 is
+ *                             treated like an inhibit (nothing evolves while it is 0).
  *   4. permille -> us      -> neutral + sign * (deadband_us + |applied| * (limit_span - deadband_us))
- *   5. hard clamp          -> |pulse - neutral| <= ceiling span AND <= current limit span,
+ *   5. dwell guard         -> a pulse whose sign differs from the last non-neutral (non-brake) pulse is
+ *                             only emitted after dir_change_neutral_ms of EXACT neutral pulses
+ *                             (measured on the emitted pulse, so no internal path can bypass it)
+ *   6. hard clamp          -> |pulse - neutral| <= ceiling span AND <= current limit span,
  *                             pulse within [pulse_min_us, pulse_max_us] and within [1000, 2000].
+ *      Exception: the double-tap BRAKE pulse is neutral - min(dt_brake_us, ceiling span). It is NOT
+ *      scaled by (or limited to) the runtime limit, so a small limit cannot push it into the ESC
+ *      deadband; it is bounded only by its own us option, the ceiling and the [1000, 2000] clamp.
+ *
+ * Ramp-down bound: from any applied value, a 0 target reaches exact neutral within max_ramp_down_ms
+ * of real time (decel uses the real elapsed time, accel steps are capped at 50 ms per update; the
+ * decel rate is raised if needed so that 1000 permille / decel <= max_ramp_down_ms).
  *
  * Motor direction: "+" is ESC forward (pulse above neutral). If the car drives backwards for a
  * positive command, swap the two motor wires at the ESC output (brushed motor) - there is
@@ -51,9 +62,12 @@ typedef struct {
     uint32_t arming_ms;               /* neutral hold before first non-neutral pulse, default 3000 */
     cp_reverse_mode_t reverse_mode;   /* default CP_REVERSE_DIRECT */
     uint16_t dir_change_neutral_ms;   /* min neutral dwell when the sign flips, default 250 */
-    uint16_t dt_brake_permille;       /* double tap: brake pulse magnitude (of limit), default 300 */
+    uint16_t dt_brake_permille;       /* DEPRECATED, ignored (kept for source compatibility); use dt_brake_us */
     uint16_t dt_brake_ms;             /* double tap: brake pulse duration, default 150 */
     uint16_t dt_neutral_ms;           /* double tap: neutral after the brake pulse, default 150 */
+    uint16_t dt_brake_us;             /* double tap: brake pulse offset below neutral, us, default 150
+                                         [NOT MEASURED]; clamped to the ceiling span */
+    uint16_t max_ramp_down_ms;        /* upper bound of a ramp to neutral (expiry), default 250 */
 } cp_throttle_config_t;
 
 typedef enum {
@@ -70,14 +84,15 @@ typedef struct {
     uint32_t arm_start_ms;
     int16_t target_permille;
     int32_t applied_u;            /* applied throttle in 1/1000 permille (fixed point) */
-    int8_t last_dir;              /* sign of the last non-zero applied output (brake pulse excluded) */
+    int8_t last_dir;              /* sign of the last non-neutral emitted pulse (brake pulse excluded) */
     bool reverse_engaged;         /* double tap: ESC believed to be in reverse mode */
-    uint32_t neutral_since_ms;    /* when applied last became 0 */
+    uint32_t neutral_since_ms;    /* when the emitted pulse last became exactly neutral */
     cp_throttle_phase_t phase;
     uint32_t phase_start_ms;
     bool have_last;
     uint32_t last_ms;
     uint16_t pulse_us;
+    bool pulse_nonneutral;        /* last emitted pulse was not neutral (brake included) */
 } cp_throttle_t;
 
 /* Fills *cfg with the documented defaults. */
@@ -117,6 +132,10 @@ bool cp_throttle_is_neutral(const cp_throttle_t *t);
 uint16_t cp_throttle_pulse(const cp_throttle_t *t);
 /* Largest allowed |pulse - neutral| for the ceiling (independent of the runtime limit). */
 uint16_t cp_throttle_ceiling_span_us(const cp_throttle_t *t);
+/* Effective worst-case ramp-down time to exact neutral (ms), see the header comment. */
+uint16_t cp_throttle_max_ramp_down_ms(const cp_throttle_t *t);
+/* Effective brake pulse offset below neutral (us) used by the double-tap sequence. */
+uint16_t cp_throttle_brake_us(const cp_throttle_t *t);
 
 #ifdef __cplusplus
 }
