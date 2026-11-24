@@ -103,6 +103,9 @@ static void check_events(fake_ws_server_t *s, fs_trigger_t trig, const char *tex
             continue;
         }
         fire(s, i);
+        if (trig == FS_ON_TEXT) {
+            break; /* one scripted answer per received text message */
+        }
     }
 }
 

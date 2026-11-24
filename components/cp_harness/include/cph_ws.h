@@ -89,6 +89,15 @@ typedef struct {
     size_t ctl_len;
     uint16_t close_code;  /* received close code (1005 = none) */
     uint16_t error_code;  /* close code we must send after CPH_WSP_ERROR (1002, 1007, 1009) */
+    /* streaming sink (optional): data payload bytes go to on_data as they arrive instead of msg; msg_len
+     * then counts the bytes delivered; a message may be up to stream_cap bytes; TEXT is UTF-8-validated
+     * incrementally */
+    void (*on_data)(void *user, const uint8_t *data, size_t len);
+    void *data_user;
+    uint64_t stream_cap;
+    uint64_t stream_len;
+    uint8_t u8_need;      /* incremental UTF-8: continuation bytes still expected */
+    uint8_t u8_lo, u8_hi; /* allowed range of the next continuation byte */
 } cph_ws_parser_t;
 
 void cph_ws_parser_init(cph_ws_parser_t *p, uint8_t *msg_buf, size_t msg_cap);
@@ -98,6 +107,10 @@ void cph_ws_parser_init(cph_ws_parser_t *p, uint8_t *msg_buf, size_t msg_cap);
  * the parser must not be fed again.
  */
 cph_wsp_event_t cph_ws_parser_feed(cph_ws_parser_t *p, const uint8_t *data, size_t len, size_t *consumed);
+
+/* Switches data messages to streaming delivery (see cph_ws_parser_t.on_data); on_data NULL switches back. */
+void cph_ws_parser_set_sink(cph_ws_parser_t *p, void (*on_data)(void *user, const uint8_t *data, size_t len),
+                            void *user, uint64_t max_message);
 
 /* Builds one masked client frame header (2..14 bytes); returns its length. */
 size_t cph_ws_frame_header(uint8_t out[14], uint8_t opcode, bool fin, uint64_t len, const uint8_t mask[4]);
@@ -169,6 +182,12 @@ cph_ws_err_t cph_ws_send(cph_ws_t *ws, uint8_t opcode, const uint8_t *data, size
 /* Waits up to timeout_ms (plus one stream read slice) for the next data message; answers pings, skips
  * pongs (at most 64 control frames per call), handles close. */
 cph_ws_err_t cph_ws_recv(cph_ws_t *ws, cph_ws_message_t *m, uint32_t timeout_ms);
+/* Streaming receive (large messages, e.g. base64 audio): payload bytes of every data message go to
+ * on_data while they arrive (no copy into ws->msg, so max_message may exceed CPH_WS_MAX_MESSAGE_BYTES:
+ * a message longer than max_message is a 1009 protocol error). cph_ws_recv then returns at the END of a
+ * message with m->data = NULL and m->len = its total length. */
+void cph_ws_set_stream_sink(cph_ws_t *ws, void (*on_data)(void *user, const uint8_t *data, size_t len), void *user,
+                            uint64_t max_message);
 /* Close handshake (send close code, wait for the server's close up to timeout_ms), then closes the stream. */
 cph_ws_err_t cph_ws_close(cph_ws_t *ws, uint16_t code, uint32_t timeout_ms);
 /* Drops the connection without a handshake. */

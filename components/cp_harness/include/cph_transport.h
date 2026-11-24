@@ -83,6 +83,10 @@ typedef struct {
     /* optional streamed delivery of a 2xx body (see above); NULL = buffer into body */
     bool (*on_chunk)(void *user, const char *data, size_t len);
     void *chunk_user;
+    /* optional: called (with chunk_user) while the transport waits for response bytes, at most once per
+     * I/O slice; time spent in it is excluded from timeout_ms / stall like on_chunk time. Used to pump a
+     * TTS socket while the LLM stream is quiet. NULL = none. */
+    void (*on_idle)(void *user);
 } cph_http_response_t;
 
 typedef struct {

@@ -20,6 +20,7 @@ if(ESP_PLATFORM)
              "src/cph_sse.c"
              "src/cph_speech_stream.c"
              "src/cph_http1.c"
+             "src/cph_tts_ws.c"
         INCLUDE_DIRS "include"
         PRIV_INCLUDE_DIRS "src"
         PRIV_REQUIRES json cp_proto)

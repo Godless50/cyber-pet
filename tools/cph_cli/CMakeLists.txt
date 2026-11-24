@@ -39,7 +39,8 @@ add_library(cph_cli_core STATIC
     ${CPH_DIR}/src/cph_dialog.c
     ${CPH_DIR}/src/cph_sse.c
     ${CPH_DIR}/src/cph_speech_stream.c
-    ${CPH_DIR}/src/cph_http1.c)
+    ${CPH_DIR}/src/cph_http1.c
+    ${CPH_DIR}/src/cph_tts_ws.c)
 target_include_directories(cph_cli_core PUBLIC ${CPH_DIR}/include PRIVATE ${CPH_DIR}/src ${REPO}/components/cp_proto/include)
 target_compile_options(cph_cli_core PRIVATE ${WARN} ${SAN})
 target_link_libraries(cph_cli_core PUBLIC cph_cli_cjson)

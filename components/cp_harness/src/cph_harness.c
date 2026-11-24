@@ -631,6 +631,18 @@ static bool stream_sse_event(void *user, const char *event, const char *data, si
     return !st->text_overflow;
 }
 
+static void stream_idle(void *user)
+{
+    cph_stream_state_t *st = (cph_stream_state_t *)user;
+    uint32_t c0;
+    if (st->cb == NULL || st->cb->on_idle == NULL) {
+        return;
+    }
+    c0 = now_ms(st->h);
+    st->cb->on_idle(st->cb->user);
+    st->cb_ms += now_ms(st->h) - c0; /* consumer time, like on_segment */
+}
+
 static bool stream_chunk(void *user, const char *data, size_t len)
 {
     cph_stream_state_t *st = (cph_stream_state_t *)user;
@@ -723,6 +735,7 @@ static cph_outcome_t run_stream_attempt(cph_harness_t *h, cph_stream_state_t *st
     rs.body_cap = h->cfg.response_buf_bytes;
     rs.on_chunk = stream_chunk;
     rs.chunk_user = st;
+    rs.on_idle = (cb != NULL && cb->on_idle != NULL) ? stream_idle : NULL;
     h->resp_body[0] = '\0';
     te = h->cfg.transport.post(h->cfg.transport.ctx, &rq, &rs);
     cph_harness_wipe_secrets(h);

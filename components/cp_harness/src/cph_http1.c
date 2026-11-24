@@ -172,6 +172,7 @@ typedef struct {
     bool got_any;      /* a response byte arrived */
     bool eof;          /* the peer closed the connection */
     uint32_t cb_ms;    /* time spent inside on_chunk (not counted against timeout / stall) */
+    uint32_t last_idle;
     size_t head_bytes; /* response head bytes so far */
     /* response head */
     int status;
@@ -237,6 +238,26 @@ static cph_transport_err_t write_all(call_t *k, const uint8_t *d, size_t len)
     return CPH_TR_OK;
 }
 
+/* resp->on_idle: after every quiet slice, and at least every CPH_HTTP1_IDLE_MS while bytes keep coming
+ * (a TTS socket must be drained even when the LLM stream never pauses). Its time is consumer time. */
+#define CPH_HTTP1_IDLE_MS 50u
+static void call_idle(call_t *k, bool quiet)
+{
+    uint32_t t0, spent;
+    if (k->resp->on_idle == NULL || k->status < 200 || k->status > 299) {
+        return;
+    }
+    t0 = now_ms(k->c);
+    if (!quiet && t0 - k->last_idle < CPH_HTTP1_IDLE_MS) {
+        return;
+    }
+    k->resp->on_idle(k->resp->chunk_user);
+    spent = now_ms(k->c) - t0;
+    k->cb_ms += spent;
+    k->last_rx += spent;
+    k->last_idle = now_ms(k->c);
+}
+
 /* Makes at least one received byte available in rx. TIMEOUT on deadline / stall, IO on error / EOF
  * (k->eof tells a clean close apart). */
 static cph_transport_err_t fill(call_t *k)
@@ -259,6 +280,7 @@ static cph_transport_err_t fill(call_t *k)
                 wait = rest;
             }
         }
+        call_idle(k, false);
         e = c->stream.read(c->stream.ctx, c->rx, sizeof(c->rx), &got, wait);
         if (e == CPH_ST_OK && got > 0 && got <= sizeof(c->rx)) {
             c->rx_pos = 0;
@@ -268,6 +290,7 @@ static cph_transport_err_t fill(call_t *k)
             return CPH_TR_OK;
         }
         if (e == CPH_ST_TIMEOUT || (e == CPH_ST_OK && got == 0)) {
+            call_idle(k, true);
             if (left_ms(k) == 0) {
                 return CPH_TR_TIMEOUT;
             }

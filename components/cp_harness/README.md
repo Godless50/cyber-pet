@@ -44,6 +44,7 @@ components/cp_harness/            переносимое ядро, C99, без E
   include/cph_dialog.h            реплика целиком: звук -> STT -> LLM -> TTS, задержки по этапам
   include/cph_sse.h               инкрементальный разбор Server-Sent Events
   include/cph_speech_stream.h     выделение speech_ru из растущего JSON и нарезка на предложения
+  include/cph_tts_ws.h            TTS ElevenLabs по WebSocket (stream-input): одна сессия на ответ
   src/                            реализация
   host/                           тесты на ПК (CMake + ctest, ASan/UBSan, без зависимостей), stack_check.py
 components/cp_harness_esp/        поток байт на esp-tls (пакет сертификатов), транспорт = cph_http1 поверх него, ГСЧ
@@ -268,6 +269,75 @@ ElevenLabs уже сказанный текст передаётся как `pre
 **Интеграционный слой тестов** (`host/test_integration.c`): настоящий `cph_http1` под оркестратором и
 потоковой репликой поверх сценарных серверов (`fake_http` для LLM/STT/TTS, `fake_stream` для live), одни
 часы; модульные тесты на `fake_transport` обходят `cph_http1` и его правила времени.
+
+## TTS по WebSocket (ElevenLabs stream-input, `cph_tts_ws`)
+
+Одна сессия на ответ: предложения потокового ответа LLM уходят в открытый сокет по мере появления, просодия
+непрерывна между предложениями (вместо HTTP-запроса на каждое предложение с `previous_text`). HTTP-поток
+остаётся запасным путём.
+
+**Протокол и источники.** Спецификация AsyncAPI 2.6.0 «V 1 Text To Speech Voice Id Stream Input» со страницы
+документации `elevenlabs.io/docs/api-reference/text-to-speech/v-1-text-to-speech-voice-id-stream-input`
+(версия Markdown этой страницы) и SDK `elevenlabs 2.79.0` (`realtime_tts.py`, `url_utils.py`,
+`core/client_wrapper.py`, `types/initialize_connection.py`, `send_text.py`, `close_connection.py`,
+`audio_output.py`, `final_output.py`):
+
+| Факт | Источник |
+|---|---|
+| `wss://api.elevenlabs.io/v1/text-to-speech/{voice_id}/stream-input` (и региональные серверы) | AsyncAPI `servers`, `channels`; SDK `convert_realtime` (`build_ws_url(..., ["v1","text-to-speech",voice_id,"stream-input"])`) |
+| query: `model_id` (по умолчанию eleven_multilingual_v2), `language_code`, `output_format`, `inactivity_timeout` (по умолчанию 20, максимум 180), `sync_alignment`, `auto_mode`, `apply_text_normalization`, `seed`, `enable_ssml_parsing`, `enable_logging` | AsyncAPI `bindings.ws.query` |
+| ключ — заголовок `xi-api-key` в upgrade-запросе (или поле `xi-api-key` в ПЕРВОМ сообщении) | AsyncAPI `bindings.ws.headers`, `InitializeConnection`; SDK `client_wrapper.get_headers` |
+| первое сообщение `{"text":" ", "voice_settings":{...}, "generation_config":{"chunk_length_schedule":[...]}}` («The initial text that must be sent is a blank space») | AsyncAPI `InitializeConnection`; SDK |
+| текст `{"text":"...", "flush":true}`, текст «Should always end with a single space string»; `flush` — «forces the generation of audio» | AsyncAPI `SendText` |
+| конец ввода `{"text":""}` | AsyncAPI `CloseConnection` |
+| ответы `{"audio":"<base64>", "alignment":{...}, "normalizedAlignment":{...}}` и `{"isFinal":true}` («audio will be null») | AsyncAPI `AudioOutput`, `FinalOutput` |
+| `chunk_length_schedule` по умолчанию [120, 160, 250, 290], каждое 50..500 | AsyncAPI `GenerationConfig` |
+| ошибка — сообщение с полем `message`; закрытие с кодом ≠ 1000 — ошибка | SDK `convert_realtime` (обработка `ConnectionClosed`) |
+
+Пример (ключ скрыт), `cph_cli dump-request`:
+```
+GET /v1/text-to-speech/<voice_id>/stream-input?model_id=eleven_flash_v2_5&language_code=ru&output_format=pcm_16000&inactivity_timeout=20 HTTP/1.1
+Host: api.elevenlabs.io
+xi-api-key: <redacted>
+-> {"text":" "}
+-> {"text":"Привет! Я Кибер, твой робот. ","flush":true}
+-> {"text":""}
+<- {"audio":"<base64 PCM16>","alignment":{...}}   ...   <- {"isFinal":true}
+```
+
+[НЕ ПРОВЕРЕНО] (опции с умолчанием): точная форма сообщения об ошибке; сбрасывает ли `{"text":" "}` таймер
+неактивности (`keepalive_ms` 15 с < `inactivity_timeout` 20 с); тарификация сессии без текста (сокет,
+открытый заранее и не понадобившийся, закрывается `{"text":""}` + close 1000 без единого символа); размер
+одного аудиосообщения на сервере; поддержка `language_code` моделями; поведение `flush` после каждого
+предложения на качество.
+
+**Размер сообщений и разбор.** Аудио приходит base64 внутри JSON. Граница сообщения `max_message` 2 МБ:
+одна генерация — не больше 500 символов (максимум расписания) ≈ 30 с PCM16 16 кГц = 0,96 МБ, × 4/3 base64 +
+массивы выравнивания < 2 МБ. Память это не стоит: у `cph_ws` добавлен потоковый приём (`cph_ws_set_stream_sink`) —
+байты сообщения идут в маленький сканер по мере прихода (UTF-8 проверяется инкрементально, 1007/1009 как
+раньше), без cJSON и без второй копии: сканер держит только верхнеуровневые `audio` (декодируется из base64
+на лету в буфер 384 байта), `isFinal` и поля ошибки, объекты выравнивания пропускает. В приёмник идут только
+целые отсчёты (перенос между сообщениями; кадр ≤ 8 байт). Фаззинг сканера — 120 000 итераций с проверкой
+декодированных байт.
+
+**API и блокировки.** Одна сетевая задача, без блокировок и скрытых потоков. `open` (connect + TLS + upgrade +
+первое сообщение, время в `open_ms`) ≤ `connect_timeout_ms`; `send_text` ≤ `write_timeout_ms` + срез;
+`poll(timeout)` ≤ timeout + срез (0 — только то, что уже пришло; разбирается не дольше 2 мс после дедлайна
+и не больше 64 чтений); `finish` (конец ввода, ждать `isFinal`) ≤ своего таймаута; `close_unused`; `abort`.
+Пока LLM «думает», `poll` раз в `keepalive_ms` шлёт `{"text":" "}`.
+
+**В потоковой реплике** (`cph_dialog_t.tts_ws_*`): каждое предложение сразу уходит в сокет (`flush`), звук
+забирается из сокета в приёмник и в `on_segment`, и в новом `on_idle` (транспорт LLM вызывает его в тишине и
+не реже чем раз в 50 мс, пока идут байты; время — потребительское, в дедлайн LLM не входит) — так в одной
+задаче чередуются «кусок LLM», «новое предложение в сокет» и «звук из сокета в динамик». После конца потока
+LLM — `{"text":""}` и дослив до `isFinal` в пределах дедлайна реплики. Сокет не открылся / упал до первого
+звука → весь уже отправленный текст и остаток ответа идут HTTP-путём; упал после начала звука → `tts_dead`
+(частичная речь), предложение не повторяется. Семантика фиксации не меняется. **Предоткрытие**
+(`tts_ws_preopen`): в live-реплике сокет открывается, пока пользователь ещё говорит — рукопожатие уходит с
+критического пути (в тесте: открытие 400 мс, они не входят в «конец речи → первый звук»); в REST-реплике
+сокет открывается при первом предложении (сервер в это время продолжает генерировать ответ LLM), заранее
+открывать бессмысленно. Если ответ оказался записанной фразой — `close_unused` (без текста, close 1000).
+Метрики: `tts_ws_open_ms`, `tts_ws_text_to_audio_ms` (первый текст → первый звук), `end_to_first_audio_ms`.
 
 ## HTTP-клиент устройства (`cph_http1`) и транспорт ESP
 
@@ -574,6 +644,9 @@ idf.py -C components/cp_harness_esp/test_apps/build_check -B build/hc_s3 -D SDKC
     концу фразы убран (он делал поток и валидатор несогласованными).
 30. Извлечение JSON из текста: только объекты верхнего уровня с `speech_ru`; при других JSON-значениях
     рядом движения не исполняются.
+32. TTS по WebSocket: модель `eleven_flash_v2_5`, `language_code=ru`, `pcm_16000`, `inactivity_timeout=20`,
+    `flush` после каждого предложения, расписание чанков сервера по умолчанию; KeepAlive раз в 15 с;
+    `max_message` 2 МБ; live-реплика открывает сокет заранее; HTTP-поток — запасной путь.
 31. Блок `<данные_о_людях>`: кроме `<`/`>` нейтрализуются похожие скобки (＜＞ ‹› 〈〉 《》 ⟨⟩ ﹤﹥ ❬❭❮❯❰❱ и
     т.п.; обычные «ёлочки» остаются) и `_` (слово-разделитель `данные_о_людях` не набрать).
 
@@ -599,4 +672,5 @@ idf.py -C components/cp_harness_esp/test_apps/build_check -B build/hc_s3 -D SDKC
 - Потоковая выдача LLM: формат событий взят из skill и исходников SDK, проверен против локального макета
   (`cph_cli ask/turn/bench/bench-turn --stream`), не против живых Anthropic/DeepSeek. Порядок генерации
   полей по схеме, `stream_options.include_usage` у DeepSeek, `reasoning_content` — [НЕ ПРОВЕРЕНО].
-- Не реализовано: TTS по WebSocket у ElevenLabs (сейчас — HTTP-поток на каждое предложение).
+- TTS по WebSocket: проверен против фейкового сервера в тестах и локального python-макета (`cph_cli tts --ws`,
+  `turn --stream --tts-ws`, с `--live`), не против живого ElevenLabs.

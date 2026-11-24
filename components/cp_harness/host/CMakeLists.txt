@@ -43,7 +43,8 @@ add_library(cp_harness_host STATIC
     ${CPH_DIR}/src/cph_dialog.c
     ${CPH_DIR}/src/cph_sse.c
     ${CPH_DIR}/src/cph_speech_stream.c
-    ${CPH_DIR}/src/cph_http1.c)
+    ${CPH_DIR}/src/cph_http1.c
+    ${CPH_DIR}/src/cph_tts_ws.c)
 target_include_directories(cp_harness_host PUBLIC ${CPH_DIR}/include PRIVATE ${CPH_DIR}/src ${CP_PROTO_INC})
 target_compile_options(cp_harness_host PRIVATE ${CPH_WARN} ${CPH_SAN})
 target_link_libraries(cp_harness_host PUBLIC cph_cjson)
@@ -56,7 +57,7 @@ if(CPH_BUILD_TESTS)
     target_include_directories(cph_test_support PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${CPH_DIR}/src ${CP_PROTO_INC})
     target_compile_options(cph_test_support PRIVATE ${CPH_WARN} ${CPH_SAN})
     target_link_libraries(cph_test_support PUBLIC cp_harness_host)
-    foreach(t test_utf8 test_contract test_prompt test_adapters test_harness test_fuzz test_ws test_speech test_stream test_http1 test_integration)
+    foreach(t test_utf8 test_contract test_prompt test_adapters test_harness test_fuzz test_ws test_speech test_stream test_http1 test_integration test_tts_ws)
         add_executable(${t} ${t}.c)
         target_compile_options(${t} PRIVATE ${CPH_WARN} ${CPH_SAN})
         target_link_libraries(${t} PRIVATE cph_test_support)

@@ -19,6 +19,7 @@
 #define CPH_DIALOG_H
 
 #include "cph_harness.h"
+#include "cph_tts_ws.h"
 #include "cph_stt.h"
 #include "cph_stt_stream.h"
 #include "cph_tts.h"
@@ -44,6 +45,11 @@ typedef struct {
     cph_segmenter_cfg_t segmenter;    /* zeroed = defaults */
     uint32_t turn_deadline_ms;        /* streaming: queued sentences are not started later than this after
                                          the end of speech (0 = 30000) */
+    /* optional: ElevenLabs TTS over WebSocket for the streaming turns (NULL = HTTP per sentence) */
+    const cph_tts_ws_cfg_t *tts_ws_cfg;
+    cph_stream_t tts_ws_stream;       /* its own byte stream (third connection) */
+    cph_tts_ws_t *tts_ws;             /* caller-allocated session (~42 KB) */
+    bool tts_ws_preopen;              /* live turns: open the TTS socket while the user is still speaking */
 } cph_dialog_t;
 
 typedef enum {
@@ -88,6 +94,16 @@ typedef struct {
     uint16_t seg_q_n;
     uint32_t seg_q_dropped;      /* segments that did not fit the queue (0 by construction) */
     uint32_t tts_skipped;        /* queued segments not voiced because the turn deadline passed */
+    /* TTS over WebSocket */
+    bool tts_ws_used;            /* the answer went (at least partly) through the TTS socket */
+    bool tts_ws_preopened;
+    bool tts_ws_fallback;        /* the socket failed before any audio: HTTP TTS voiced the text */
+    uint32_t tts_ws_open_ms;     /* connect + TLS + upgrade + init message */
+    uint32_t tts_ws_text_to_audio_ms; /* first text sent -> first audio byte */
+    cph_ws_err_t tts_ws_err;
+    bool tts_ws_off;             /* internal: HTTP TTS for the rest of this reply */
+    char tts_ws_text[CPH_SPEECH_MAX_BYTES + 1]; /* internal: text sent over the socket */
+    size_t tts_ws_text_len;
     uint8_t live_buf[3200];      /* internal: live capture buffer (kept off the task stack) */
     cph_stt_event_t live_ev;     /* internal: event being processed */
     const cph_dialog_t *dlg;     /* internal */

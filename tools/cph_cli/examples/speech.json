@@ -65,5 +65,14 @@
     "max_text_bytes": 1000,
     "deadline_ms": 20000
   },
+  "tts_ws": {
+    "_comment": "ElevenLabs stream-input WebSocket (one session per reply; HTTP tts stays the fallback). voice_id and the key come from \"tts\". Params from the AsyncAPI spec; preopen = open while the user speaks (live turns)",
+    "model_id": "eleven_flash_v2_5",
+    "language_code": "ru",
+    "output_format": "pcm_16000",
+    "inactivity_timeout_s": 20,
+    "keepalive_ms": 15000,
+    "preopen": true
+  },
   "context": { "battery_pct": 80, "speaker_name": "Маша", "speaker_maturity": 0.3, "child_present_nearby": true }
 }

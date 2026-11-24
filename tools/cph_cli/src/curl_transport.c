@@ -349,7 +349,7 @@ static cph_transport_err_t curl_post(void *ctx, const cph_http_request_t *req, c
     uint32_t t0 = mono_now(NULL);
     uint32_t hard_ms = req->timeout_ms; /* network time (callback time excluded); curl max-time is a backstop */
     char maxtime[32];
-    uint32_t last_data;
+    uint32_t last_data, last_idle = 0;
     active_call_t *act = NULL;
     /* per call (not static): the streaming turn runs a TTS call inside the LLM call's on_chunk */
     outparse_t *opp = (outparse_t *)calloc(1, sizeof(outparse_t));
@@ -570,6 +570,20 @@ static cph_transport_err_t curl_post(void *ctx, const cph_http_request_t *req, c
         }
         if (nf == 0) {
             break;
+        }
+        if (resp->on_idle != NULL && opp->in_body && resp->http_status >= 200 && resp->http_status <= 299 &&
+            now - last_idle >= 50u) {
+            /* at least every 50 ms, also while bytes keep coming (drains the TTS socket) */
+            uint32_t c0 = mono_now(NULL), spent;
+            resp->on_idle(resp->chunk_user);
+            spent = mono_now(NULL) - c0;
+            opp->cb_ms += spent;
+            last_data += spent;
+            last_idle = mono_now(NULL);
+        }
+        if (resp->on_idle != NULL && opp->in_body && resp->http_status >= 200 && resp->http_status <= 299 &&
+            wait > 50u) {
+            wait = 50u; /* an idle hook wants control at least every 50 ms while the stream is quiet */
         }
         pr = poll(pfd, (nfds_t)nf, (int)wait);
         if (pr < 0 && errno == EINTR) {

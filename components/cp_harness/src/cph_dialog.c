@@ -154,6 +154,128 @@ static void drain_queue(const cph_dialog_t *d, cph_dialog_result_t *out)
     }
 }
 
+/* ---- TTS over WebSocket (one session per reply) ---- */
+
+static bool ws_mode(const cph_dialog_t *d)
+{
+    return d->tts_ws_cfg != NULL && d->tts_ws != NULL && d->tts_ws_stream.connect != NULL;
+}
+
+static void ws_open(const cph_dialog_t *d, cph_dialog_result_t *out)
+{
+    cph_ws_err_t e = cph_tts_ws_open(d->tts_ws, d->tts_ws_cfg, d->tts_ws_stream, d->rng, d->clock);
+    out->tts_ws_open_ms = d->tts_ws->open_ms;
+    if (e != CPH_WS_OK) {
+        out->tts_ws_err = e;
+        out->tts_ws_off = true; /* cannot open: HTTP TTS for this reply */
+    }
+}
+
+/* metrics after every exchange with the socket */
+static void ws_account(cph_dialog_result_t *out)
+{
+    const cph_tts_ws_t *w = out->dlg->tts_ws;
+    if (w->first_audio_at != 0 && out->tts.first_audio_at == 0) {
+        out->tts.first_audio_at = w->first_audio_at;
+        out->end_to_first_audio_ms = w->first_audio_at - out->speech_end_ms;
+        out->tts_ws_text_to_audio_ms = w->first_audio_at - w->first_text_at;
+        out->tts_ttfb_ms = out->tts_ws_text_to_audio_ms;
+    }
+    if (w->sink_refused) {
+        out->tts_dead = true;
+    }
+}
+
+/* The socket failed. Before any audio: everything sent so far is voiced over HTTP and the rest of the
+ * reply follows over HTTP. After audio started: the reply stays partial - a sentence is never restarted. */
+static void ws_failed(cph_dialog_result_t *out, cph_ws_err_t e)
+{
+    cph_tts_ws_t *w = out->dlg->tts_ws;
+    out->tts_ws_err = e;
+    out->tts_ws_off = true;
+    if (w->audio_bytes > 0) {
+        cph_tts_ws_abort(w);
+        out->tts_dead = true;
+        return;
+    }
+    cph_tts_ws_abort(w);
+    out->tts_ws_fallback = true;
+    if (out->tts_ws_text_len > 0) {
+        synth_segment(out, out->tts_ws_text, out->tts_ws_text_len);
+    }
+}
+
+static void ws_pump(cph_dialog_result_t *out)
+{
+    cph_tts_ws_t *w = out->dlg->tts_ws;
+    cph_ws_err_t e;
+    if (out->tts_ws_off || !w->open) {
+        return;
+    }
+    e = cph_tts_ws_poll(w, out->sink, 0);
+    if (e != CPH_WS_OK && e != CPH_WS_TIMEOUT) {
+        ws_failed(out, e);
+    }
+    ws_account(out);
+}
+
+/* on_segment with the TTS socket: push the sentence (flush = generate now) and drain what is ready */
+static bool ws_segment(void *user, const char *text, size_t len, uint32_t index)
+{
+    cph_dialog_result_t *out = (cph_dialog_result_t *)user;
+    const cph_dialog_t *d = out->dlg;
+    cph_ws_err_t e;
+    if (out->tts_dead) {
+        return true;
+    }
+    if (!out->tts_ws_off && !d->tts_ws->open) {
+        ws_open(d, out);
+    }
+    if (out->tts_ws_off) {
+        return speak_segment(user, text, len, index); /* HTTP path (first now, rest queued) */
+    }
+    if (out->tts_ws_text_len + len < sizeof(out->tts_ws_text)) {
+        memcpy(out->tts_ws_text + out->tts_ws_text_len, text, len);
+        out->tts_ws_text_len += len;
+        out->tts_ws_text[out->tts_ws_text_len] = '\0';
+    }
+    out->tts_ws_used = true;
+    out->tts_called = true;
+    out->tts_segments++;
+    e = cph_tts_ws_send_text(d->tts_ws, text, len, true);
+    if (e != CPH_WS_OK) {
+        ws_failed(out, e);
+        ws_account(out);
+        return true;
+    }
+    ws_pump(out);
+    return true;
+}
+
+static void ws_idle(void *user)
+{
+    ws_pump((cph_dialog_result_t *)user);
+}
+
+/* after the LLM stream: end of input, drain the rest of the audio within the turn deadline */
+static void ws_complete(const cph_dialog_t *d, cph_dialog_result_t *out)
+{
+    uint32_t limit = d->turn_deadline_ms != 0 ? d->turn_deadline_ms : 30000u, el = dnow(d) - out->speech_end_ms;
+    cph_ws_err_t e;
+    if (out->tts_ws_off || !d->tts_ws->open) {
+        return;
+    }
+    if (out->tts_ws_text_len == 0) {
+        cph_tts_ws_close_unused(d->tts_ws); /* silent / empty answer: nothing generated */
+        return;
+    }
+    e = cph_tts_ws_finish(d->tts_ws, out->sink, el < limit ? limit - el : 1u);
+    if (e != CPH_WS_OK) {
+        ws_failed(out, e);
+    }
+    ws_account(out);
+}
+
 static void answer_stream(const cph_dialog_t *d, const cph_context_t *ctx, const char *text, size_t len,
                           uint32_t speech_end, const cph_audio_sink_t *sink, cph_dialog_result_t *out)
 {
@@ -169,7 +291,9 @@ static void answer_stream(const cph_dialog_t *d, const cph_context_t *ctx, const
     out->sink = sink;
     out->speech_end_ms = speech_end;
     out->llm_streamed = true;
-    cb.on_segment = speak_segment;
+    memset(&cb, 0, sizeof(cb));
+    cb.on_segment = ws_mode(d) ? ws_segment : speak_segment;
+    cb.on_idle = ws_mode(d) ? ws_idle : NULL;
     cb.user = out;
     cb.segmenter = d->segmenter;
     if (cb.segmenter.min_chars == 0 && cb.segmenter.max_chars == 0) {
@@ -180,7 +304,12 @@ static void answer_stream(const cph_dialog_t *d, const cph_context_t *ctx, const
     st = cph_harness_ask_stream(d->llm, d->stream_state, ctx, text, len, &cb, &out->llm);
     out->llm_ms = dnow(d) - t0;
     if (st == CPH_OK && out->llm.source == CPH_SRC_LLM) {
+        if (ws_mode(d)) {
+            ws_complete(d, out);
+        }
         drain_queue(d, out); /* every delivered segment (also of a partial answer) is the robot's answer */
+    } else if (ws_mode(d) && d->tts_ws->open) {
+        cph_tts_ws_close_unused(d->tts_ws); /* pre-opened, answer canned: closed without any text */
     }
     if (st != CPH_OK) {
         set_canned(out, st == CPH_ERR_INPUT ? CPH_CANNED_NOT_HEARD : CPH_CANNED_BROKEN);
@@ -193,6 +322,9 @@ static void answer_stream(const cph_dialog_t *d, const cph_context_t *ctx, const
         }
     }
     out->reply = &out->llm.reply;
+    if (out->tts_ws_used) {
+        out->tts.audio_bytes += d->tts_ws->audio_bytes; /* socket audio + HTTP fallback audio */
+    }
     if (out->llm.source == CPH_SRC_CANNED) {
         out->canned = out->llm.canned_phrase;
         return;
@@ -363,6 +495,13 @@ static cph_status_t turn_live(const cph_dialog_t *d, const cph_live_audio_t *a, 
     t_start = dnow(d);
     c.live = open_session(&c) || open_session(&c); /* one retry */
     out->stt_path = c.live ? CPH_STT_PATH_LIVE : CPH_STT_PATH_REST_FALLBACK;
+    out->dlg = d;
+    if (stream && ws_mode(d) && d->tts_ws_preopen) {
+        /* the TTS handshake happens while the user is still speaking (the microphone queue holds the
+         * audio meanwhile), i.e. off the critical path of the reply */
+        ws_open(d, out);
+        out->tts_ws_preopened = !out->tts_ws_off;
+    }
     while (!eos && dnow(d) - t_start < max_ms) {
         size_t n = a->read(a->user, buf, sizeof(out->live_buf), 20, &eos);
         if (n > sizeof(out->live_buf)) {
@@ -381,6 +520,9 @@ static cph_status_t turn_live(const cph_dialog_t *d, const cph_live_audio_t *a, 
             }
         }
         drain_events(&c);
+        if (out->tts_ws_preopened && d->tts_ws->open) {
+            (void)cph_tts_ws_poll(d->tts_ws, NULL, 0); /* pings / keepalive while the user speaks */
+        }
     }
     speech_end = dnow(d);
     if (c.live) {
@@ -407,6 +549,9 @@ static cph_status_t turn_live(const cph_dialog_t *d, const cph_live_audio_t *a, 
     out->stt_ms = dnow(d) - speech_end;
     if (!have_text) {
         set_canned(out, CPH_CANNED_NOT_HEARD);
+        if (out->tts_ws_preopened && d->tts_ws->open) {
+            cph_tts_ws_close_unused(d->tts_ws); /* nothing to say: closed without any text */
+        }
     } else {
         answer_any(d, ctx, out->stt.text, out->stt.text_len, speech_end, sink, out, stream);
     }

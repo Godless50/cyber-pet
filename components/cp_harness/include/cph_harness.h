@@ -188,6 +188,9 @@ typedef struct {
     bool (*on_segment)(void *user, const char *text, size_t len, uint32_t index);
     void *user;
     cph_segmenter_cfg_t segmenter;
+    /* optional: called while the LLM stream is quiet (transport on_idle), e.g. to drain TTS audio; its
+     * time is consumer time like on_segment's. NULL = none. Zero the whole struct before filling it. */
+    void (*on_idle)(void *user);
 } cph_stream_callbacks_t;
 
 /* Per-call streaming state (~20 KB, caller-allocated; may live in PSRAM). */

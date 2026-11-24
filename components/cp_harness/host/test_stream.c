@@ -632,6 +632,7 @@ static void setup(const fake_step_t *s, size_t n, const fake_extra_t *x, bool st
 static cph_status_t ask_stream(void)
 {
     cph_stream_callbacks_t cb;
+    memset(&cb, 0, sizeof(cb));
     cb.on_segment = on_seg;
     cb.user = NULL;
     cb.segmenter = cph_segmenter_defaults();
@@ -849,6 +850,7 @@ static void test_ask_stream_mismatch(void)
     s[0].body = g_sse0;
     setup(s, 1, x, true, true);
     g_h.cfg.limits.speech_max_chars = 60;
+    memset(&cb, 0, sizeof(cb));
     cb.on_segment = on_seg;
     cb.user = NULL;
     cb.segmenter.min_chars = 10;

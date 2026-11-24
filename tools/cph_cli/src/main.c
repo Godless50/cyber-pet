@@ -41,9 +41,9 @@ static void usage(void)
             "  cph_cli -c CONFIG dump-request [\"TEXT\"] [--stream]\n"
             "  cph_cli -c CONFIG stt FILE.wav|FILE.raw\n"
             "  cph_cli -c CONFIG stt-live FILE.wav [--fast]\n"
-            "  cph_cli -c CONFIG tts \"TEXT\" --out FILE.wav\n"
-            "  cph_cli -c CONFIG turn FILE.wav --out FILE.wav [--live] [--fast] [--stream]\n"
-            "  cph_cli -c CONFIG bench-turn --n N --audio FILE.wav [--live] [--fast] [--stream]\n"
+            "  cph_cli -c CONFIG tts \"TEXT\" --out FILE.wav [--ws]\n"
+            "  cph_cli -c CONFIG turn FILE.wav --out FILE.wav [--live] [--fast] [--stream [--tts-ws]]\n"
+            "  cph_cli -c CONFIG bench-turn --n N --audio FILE.wav [--live] [--fast] [--stream [--tts-ws]]\n"
             "API keys are read from the environment variables named by \"key_env\" in CONFIG.\n"
             "Audio: 16-bit PCM WAV (or raw PCM16 LE) at the configured sample rate, mono.\n");
 }
@@ -53,6 +53,9 @@ typedef struct {
     curl_transport_t curl;
     curl_transport_t curl_tts; /* TTS has its own transport: it runs inside the LLM stream's callback */
     ossl_stream_t ossl;
+    ossl_stream_t ossl_tts;    /* the TTS WebSocket has its own connection */
+    cph_tts_ws_t *tws;
+    bool tts_ws_mode;          /* --tts-ws / --ws */
     cph_stream_state_t *stream_state;
     cph_harness_t h;
     void *ws;
@@ -86,9 +89,11 @@ static int app_init(app_t *a, const char *config_path, int need_keys)
             }
         }
     }
-    for (i = 0; i < 3; i++) {
-        const char **slot = i == 0 ? &a->cfg.stt.api_key : (i == 1 ? &a->cfg.live.api_key : &a->cfg.tts.api_key);
-        bool present = (i == 0 && a->cfg.has_stt) || (i == 1 && a->cfg.has_live) || (i == 2 && a->cfg.has_tts);
+    for (i = 0; i < 4; i++) {
+        const char **slot = i == 0 ? &a->cfg.stt.api_key
+                                   : (i == 1 ? &a->cfg.live.api_key : (i == 2 ? &a->cfg.tts.api_key : &a->cfg.tts_ws.api_key));
+        bool present = (i == 0 && a->cfg.has_stt) || (i == 1 && a->cfg.has_live) || (i == 2 && a->cfg.has_tts) ||
+                       (i == 3 && a->cfg.has_tts_ws);
         if (present && a->cfg.speech_key_env[i] != NULL && (*slot == NULL || (*slot)[0] == '\0')) {
             if (need_keys) {
                 fprintf(stderr, "warning: environment variable %s is not set\n", a->cfg.speech_key_env[i]);
@@ -100,8 +105,10 @@ static int app_init(app_t *a, const char *config_path, int need_keys)
     curl_transport_init(&a->curl);
     curl_transport_init(&a->curl_tts);
     ossl_stream_init(&a->ossl);
+    ossl_stream_init(&a->ossl_tts);
     a->stream_state = (cph_stream_state_t *)calloc(1, sizeof(cph_stream_state_t));
-    if (a->stream_state == NULL) {
+    a->tws = (cph_tts_ws_t *)calloc(1, sizeof(cph_tts_ws_t));
+    if (a->stream_state == NULL || a->tws == NULL) {
         fprintf(stderr, "out of memory\n");
         return -1;
     }
@@ -144,6 +151,10 @@ static int app_init(app_t *a, const char *config_path, int need_keys)
         fprintf(stderr, "stt_live config rejected\n");
         return -1;
     }
+    if (a->cfg.has_tts_ws && cph_tts_ws_cfg_validate(&a->cfg.tts_ws) != CPH_OK) {
+        fprintf(stderr, "tts_ws config rejected (voice_id / model_id tokens, schedule 50..500, tls)\n");
+        return -1;
+    }
     if (a->cfg.has_tts) {
         st = cph_tts_init(&a->tts, a->cfg.tts_adapter, &a->cfg.tts, curl_transport_iface(&a->curl_tts),
                           monotonic_clock(), a->cfg.tts_deadline_ms);
@@ -165,7 +176,9 @@ static void app_free(app_t *a)
     cph_stt_wipe_secrets(&a->stt);
     cph_tts_wipe_secrets(&a->tts);
     ossl_stream_free(&a->ossl);
+    ossl_stream_free(&a->ossl_tts);
     free(a->stream_state);
+    free(a->tws);
     cli_config_free(&a->cfg);
 }
 
@@ -556,6 +569,29 @@ static int cmd_dump(app_t *a, const char *text, bool stream)
                    "end of speech, {\"type\":\"CloseStream\"}\n\n");
         }
     }
+    if (a->cfg.has_tts_ws) {
+        char path[640], init[512];
+        if (cph_tts_ws_build_path(&a->cfg.tts_ws, path, sizeof(path)) == CPH_OK &&
+            cph_tts_ws_build_init(&a->cfg.tts_ws, init, sizeof(init)) > 0) {
+            char hostport[160];
+            if (a->cfg.tts_ws.port != (a->cfg.tts_ws.tls ? 443 : 80)) {
+                snprintf(hostport, sizeof(hostport), "%s:%u", a->cfg.tts_ws.host, (unsigned)a->cfg.tts_ws.port);
+            } else {
+                snprintf(hostport, sizeof(hostport), "%s", a->cfg.tts_ws.host);
+            }
+            printf("=== TTS (WebSocket, stream-input)\nURL %s://%s%s\n\n", a->cfg.tts_ws.tls ? "wss" : "ws", hostport,
+                   path);
+            printf("GET %s HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                   "Sec-WebSocket-Key: <16 random bytes, base64>\r\nSec-WebSocket-Version: 13\r\n"
+                   "xi-api-key: <redacted>\r\n\r\n",
+                   path, hostport);
+            printf("first message: %s\nper sentence:  {\"text\":\"<sentence> \",\"flush\":true}\nend of input:  "
+                   "{\"text\":\"\"}\n\n",
+                   init);
+        } else {
+            printf("=== TTS (WebSocket): config rejected\n");
+        }
+    }
     for (i = 0; a->tts_ok && i < a->cfg.tts.model_count; i++) {
         const cph_request_t *rq = NULL;
         printf("=== TTS model %u: %s (%s)\n", (unsigned)i + 1u, a->cfg.tts.models[i], a->cfg.tts.name);
@@ -705,6 +741,85 @@ static void wav_close(wav_sink_t *w, cph_pcm_format_t fmt)
     }
     fclose(w->f);
     w->f = NULL;
+}
+
+typedef struct {
+    cph_tts_ws_t *s;
+    const cph_audio_sink_t *sk;
+    cph_ws_err_t e;
+    unsigned sentences;
+} ws_push_t;
+
+static bool ws_push_sentence(void *user, const char *text, size_t len)
+{
+    ws_push_t *p = (ws_push_t *)user;
+    if (p->e != CPH_WS_OK) {
+        return false;
+    }
+    p->e = cph_tts_ws_send_text(p->s, text, len, true);
+    p->sentences++;
+    if (p->e == CPH_WS_OK) {
+        cph_ws_err_t pe = cph_tts_ws_poll(p->s, p->sk, 0);
+        if (pe != CPH_WS_OK && pe != CPH_WS_TIMEOUT) {
+            p->e = pe;
+        }
+    }
+    return p->e == CPH_WS_OK;
+}
+
+/* one session: open, the text sentence by sentence (as the streaming turn sends it), end of input, drain */
+static int cmd_tts_ws(app_t *a, const char *text, const char *out_path)
+{
+    wav_sink_t w;
+    cph_audio_sink_t sk;
+    cph_tts_ws_t *s = a->tws;
+    cph_segmenter_t *g;
+    ws_push_t p;
+    uint32_t t0;
+    cph_ws_err_t e;
+    if (!need(a->cfg.has_tts_ws, "tts_ws") || wav_open(&w, out_path, a->cfg.tts_ws.format) != 0) {
+        return 1;
+    }
+    sk.write = wav_write;
+    sk.user = &w;
+    t0 = now_ms();
+    e = cph_tts_ws_open(s, &a->cfg.tts_ws, ossl_stream_iface(&a->ossl_tts), ossl_rng(), monotonic_clock());
+    if (e != CPH_WS_OK) {
+        fprintf(stderr, "tts socket failed: %s (http %d) %s\n", cph_ws_err_name(e), s->ws.http_status,
+                a->ossl_tts.last_error);
+        wav_close(&w, a->cfg.tts_ws.format);
+        return 2;
+    }
+    g = (cph_segmenter_t *)calloc(1, sizeof(*g));
+    if (g == NULL) {
+        cph_tts_ws_abort(s);
+        wav_close(&w, a->cfg.tts_ws.format);
+        return 1;
+    }
+    p.s = s;
+    p.sk = &sk;
+    p.e = CPH_WS_OK;
+    p.sentences = 0;
+    cph_segmenter_init(g, NULL, NULL, ws_push_sentence, &p);
+    cph_segmenter_feed(g, text, strlen(text));
+    cph_segmenter_finish(g);
+    free(g);
+    e = p.e == CPH_WS_OK ? cph_tts_ws_finish(s, &sk, 20000) : p.e;
+    wav_close(&w, a->cfg.tts_ws.format);
+    printf("result:          %s%s\n", cph_ws_err_name(e), s->final_seen ? " (isFinal received)" : "");
+    printf("socket open:     %u ms (TCP + TLS + upgrade + init message)\n", (unsigned)s->open_ms);
+    printf("sentences sent:  %u (%u bytes of text)\n", p.sentences, (unsigned)s->text_bytes);
+    if (s->first_audio_at != 0) {
+        printf("first text -> first audio byte: %u ms\n", (unsigned)(s->first_audio_at - s->first_text_at));
+    }
+    printf("total:           %u ms\n", (unsigned)(now_ms() - t0));
+    printf("audio:           %u bytes = %u ms in %u message(s)%s -> %s\n", (unsigned)s->audio_bytes,
+           (unsigned)cph_pcm_ms(a->cfg.tts_ws.format, s->audio_bytes), (unsigned)s->messages,
+           s->dropped_tail ? " (incomplete last sample dropped)" : "", out_path != NULL ? out_path : "(not saved)");
+    if (s->error[0] != '\0') {
+        printf("error:           %s\n", s->error);
+    }
+    return e == CPH_WS_OK ? 0 : 2;
 }
 
 static int cmd_tts(app_t *a, const char *text, const char *out_path)
@@ -880,6 +995,15 @@ static int run_turn(app_t *a, const audio_file_t *af, const char *out_path, bool
     d.tts = &a->tts;
     d.clock = monotonic_clock();
     d.stream_state = a->stream_state;
+    if (stream && a->tts_ws_mode) {
+        d.tts_ws_cfg = &a->cfg.tts_ws;
+        d.tts_ws_stream = ossl_stream_iface(&a->ossl_tts);
+        d.tts_ws = a->tws;
+        d.tts_ws_preopen = a->cfg.tts_ws_preopen;
+        if (!live) {
+            d.rng = ossl_rng();
+        }
+    }
     if (live) {
         cph_live_audio_t la;
         memset(&mic, 0, sizeof(mic));
@@ -942,6 +1066,12 @@ static int run_turn(app_t *a, const audio_file_t *af, const char *out_path, bool
             printf("live: %u interim, %u final, %u reconnect(s)\n", (unsigned)r->live_interims, (unsigned)r->live_finals,
                    (unsigned)r->live_reconnects);
         }
+        if (r->tts_ws_used || r->tts_ws_preopened || r->tts_ws_fallback) {
+            printf("tts socket: open %u ms%s, first text -> first audio %u ms%s%s\n", (unsigned)r->tts_ws_open_ms,
+                   r->tts_ws_preopened ? " (pre-opened while the user spoke)" : "", (unsigned)r->tts_ws_text_to_audio_ms,
+                   r->tts_ws_fallback ? ", FAILED before audio -> HTTP fallback" : "",
+                   r->tts_ws_err != CPH_WS_OK ? cph_ws_err_name(r->tts_ws_err) : "");
+        }
         if (r->llm_streamed) {
             printf("stream: %u segment(s) synthesised%s%s%s\n", (unsigned)r->tts_segments,
                    r->llm.partial ? ", PARTIAL answer" : "", r->llm.speech_mismatch ? ", speech mismatch" : "",
@@ -978,8 +1108,8 @@ static int cmd_turn(app_t *a, const char *path, const char *out_path, bool live,
 static int cmd_bench_turn(app_t *a, int n, const char *path, bool live, bool fast, bool stream)
 {
     audio_file_t af;
-    uint32_t *stt, *llm, *ttfb, *e2a, *fseg;
-    size_t ns = 0, nl = 0, nt = 0, ne = 0, nf = 0;
+    uint32_t *stt, *llm, *ttfb, *e2a, *fseg, *wso;
+    size_t ns = 0, nl = 0, nt = 0, ne = 0, nf = 0, nw = 0;
     unsigned canned = 0, live_ok = 0, rest_fb = 0, reconnects = 0;
     int i;
     if (!turn_ready(a, live) || load_audio(path, a->cfg.stt.format, &af) != 0) {
@@ -990,7 +1120,9 @@ static int cmd_bench_turn(app_t *a, int n, const char *path, bool live, bool fas
     ttfb = (uint32_t *)calloc((size_t)n, sizeof(uint32_t));
     e2a = (uint32_t *)calloc((size_t)n, sizeof(uint32_t));
     fseg = (uint32_t *)calloc((size_t)n, sizeof(uint32_t));
-    if (stt == NULL || llm == NULL || ttfb == NULL || e2a == NULL || fseg == NULL) {
+    wso = (uint32_t *)calloc((size_t)n, sizeof(uint32_t));
+    if (stt == NULL || llm == NULL || ttfb == NULL || e2a == NULL || fseg == NULL || wso == NULL) {
+        free(wso);
         free(fseg);
         free(stt);
         free(llm);
@@ -1009,6 +1141,9 @@ static int cmd_bench_turn(app_t *a, int n, const char *path, bool live, bool fas
         }
         if (r->llm_streamed && r->llm_first_segment_ms > 0) {
             fseg[nf++] = r->llm_first_segment_ms;
+        }
+        if (r->tts_ws_open_ms > 0) {
+            wso[nw++] = r->tts_ws_open_ms;
         }
         if (r->stt.outcome == CPH_OUT_OK) {
             stt[ns++] = r->stt_ms;
@@ -1037,6 +1172,9 @@ static int cmd_bench_turn(app_t *a, int n, const char *path, bool live, bool fas
     if (stream) {
         print_stats("LLM first speech segment", fseg, nf);
     }
+    if (a->tts_ws_mode) {
+        print_stats("TTS socket open", wso, nw);
+    }
     print_stats("TTS first byte", ttfb, nt);
     print_stats("end of speech -> audio", e2a, ne);
     printf("  (spec stage 3 target: median end of speech -> first sound <= 2500 ms)\n");
@@ -1050,6 +1188,7 @@ static int cmd_bench_turn(app_t *a, int n, const char *path, bool live, bool fas
     free(ttfb);
     free(e2a);
     free(fseg);
+    free(wso);
     free(af.file);
     return 0;
 }
@@ -1089,6 +1228,8 @@ int main(int argc, char **argv)
             fast = true;
         } else if (strcmp(argv[i], "--stream") == 0) {
             stream = true;
+        } else if (strcmp(argv[i], "--tts-ws") == 0 || strcmp(argv[i], "--ws") == 0) {
+            app->tts_ws_mode = true;
         } else if (positional == NULL && (argv[i][0] != '-' || argv[i][1] == '\0')) {
             positional = argv[i];
         } else {
@@ -1116,7 +1257,7 @@ int main(int argc, char **argv)
     } else if (strcmp(cmd, "stt-live") == 0 && positional != NULL) {
         rc = cmd_stt_live(app, positional, fast);
     } else if (strcmp(cmd, "tts") == 0 && positional != NULL) {
-        rc = cmd_tts(app, positional, out);
+        rc = app->tts_ws_mode ? cmd_tts_ws(app, positional, out) : cmd_tts(app, positional, out);
     } else if (strcmp(cmd, "turn") == 0 && positional != NULL) {
         rc = cmd_turn(app, positional, out, live, fast, stream);
     } else if (strcmp(cmd, "bench-turn") == 0 && n > 0 && n <= BENCH_MAX_N && audio != NULL) {

@@ -612,10 +612,93 @@ static int load_tts(cli_config_t *c, const cJSON *o, char *err, size_t cap)
     return load_key(c, 2, env, &c->tts.api_key, err, cap);
 }
 
+/* "tts_ws": ElevenLabs stream-input WebSocket; voice / key default to the "tts" section */
+static int load_tts_ws(cli_config_t *c, const cJSON *o, char *err, size_t cap)
+{
+    static const char *const keys[] = {"host", "port", "tls", "allow_insecure", "key_env", "voice_id", "model_id",
+                                       "language_code", "output_format", "sample_rate", "inactivity_timeout_s",
+                                       "auto_mode", "chunk_length_schedule", "stability", "similarity_boost", "style",
+                                       "speed", "extra_query", "connect_timeout_ms", "write_timeout_ms",
+                                       "keepalive_ms", "preopen", NULL};
+    const char *env = c->speech_key_env[2];
+    const cJSON *sch, *it;
+    uint32_t u;
+    size_t i = 0;
+    int16_t pct;
+    cph_tts_ws_cfg_defaults(&c->tts_ws);
+    if (!cJSON_IsObject(o)) {
+        return fail(err, cap, "\"tts_ws\" must be an object");
+    }
+    if (c->has_tts) {
+        c->tts_ws.voice_id = c->tts.voice_id;
+    }
+    u = c->tts_ws.port;
+    if (check_keys(o, keys, "tts_ws", err, cap) || get_str(o, "host", &c->tts_ws.host, 0, err, cap) ||
+        get_u32(o, "port", &u, 1, 65535, err, cap) || get_bool(o, "tls", &c->tts_ws.tls, err, cap) ||
+        get_bool(o, "allow_insecure", &c->tts_ws.allow_insecure, err, cap) || get_str(o, "key_env", &env, 0, err, cap) ||
+        get_str(o, "voice_id", &c->tts_ws.voice_id, c->has_tts ? 0 : 1, err, cap) ||
+        get_str(o, "model_id", &c->tts_ws.model_id, 0, err, cap) ||
+        get_str(o, "language_code", &c->tts_ws.language_code, 0, err, cap) ||
+        get_str(o, "output_format", &c->tts_ws.output_format, 0, err, cap) ||
+        get_str(o, "extra_query", &c->tts_ws.extra_query, 0, err, cap) ||
+        get_u32(o, "sample_rate", &c->tts_ws.format.sample_rate, 8000, 48000, err, cap) ||
+        get_bool(o, "auto_mode", &c->tts_ws.auto_mode, err, cap) ||
+        get_u32(o, "connect_timeout_ms", &c->tts_ws.connect_timeout_ms, 100, 60000, err, cap) ||
+        get_u32(o, "write_timeout_ms", &c->tts_ws.write_timeout_ms, 10, 10000, err, cap) ||
+        get_u32(o, "keepalive_ms", &c->tts_ws.keepalive_ms, 1000, 170000, err, cap) ||
+        get_bool(o, "preopen", &c->tts_ws_preopen, err, cap)) {
+        return -1;
+    }
+    c->tts_ws.port = (uint16_t)u;
+    u = c->tts_ws.inactivity_timeout_s;
+    if (get_u32(o, "inactivity_timeout_s", &u, 0, 180, err, cap)) {
+        return -1;
+    }
+    c->tts_ws.inactivity_timeout_s = (uint16_t)u;
+    {
+        static const char *const vs[] = {"stability", "similarity_boost", "style", "speed"};
+        float *dst[4];
+        size_t k;
+        dst[0] = &c->tts_ws.stability;
+        dst[1] = &c->tts_ws.similarity_boost;
+        dst[2] = &c->tts_ws.style;
+        dst[3] = &c->tts_ws.speed;
+        for (k = 0; k < 4; k++) {
+            pct = -1;
+            if (get_pct(o, vs[k], &pct, k == 3 ? 2.0 : 1.0, err, cap)) {
+                return -1;
+            }
+            if (pct >= 0) {
+                *dst[k] = (float)pct / 100.0f;
+            }
+        }
+    }
+    sch = cJSON_GetObjectItemCaseSensitive(o, "chunk_length_schedule");
+    if (sch != NULL) {
+        if (!cJSON_IsArray(sch) || cJSON_GetArraySize(sch) > 4) {
+            return fail(err, cap, "\"chunk_length_schedule\": up to 4 numbers 50..500");
+        }
+        cJSON_ArrayForEach(it, sch)
+        {
+            if (!cJSON_IsNumber(it) || it->valuedouble < 50 || it->valuedouble > 500) {
+                return fail(err, cap, "\"chunk_length_schedule\": up to 4 numbers 50..500");
+            }
+            c->tts_ws.chunk_schedule[i++] = (uint16_t)it->valuedouble;
+        }
+    }
+    c->has_tts_ws = true;
+    if (env == c->speech_key_env[2] && c->tts.api_key != NULL && c->tts.api_key[0] != '\0') {
+        c->speech_key_env[3] = env;
+        c->tts_ws.api_key = c->tts.api_key;
+        return 0;
+    }
+    return load_key(c, 3, env, &c->tts_ws.api_key, err, cap);
+}
+
 int cli_config_load(cli_config_t *c, const char *path, char *err, size_t errcap)
 {
     static const char *const keys[] = {"total_deadline_ms", "min_attempt_ms", "breaker_threshold", "breaker_cooldown_ms",
-                                       "persona_file", "providers", "context", "stt", "stt_live", "tts", NULL};
+                                       "persona_file", "providers", "context", "stt", "stt_live", "tts", "tts_ws", NULL};
     size_t len = 0;
     char *text;
     cJSON *root;
@@ -685,6 +768,10 @@ int cli_config_load(cli_config_t *c, const char *path, char *err, size_t errcap)
         load_tts(c, cJSON_GetObjectItemCaseSensitive(root, "tts"), err, errcap)) {
         return -1;
     }
+    if (cJSON_GetObjectItemCaseSensitive(root, "tts_ws") != NULL &&
+        load_tts_ws(c, cJSON_GetObjectItemCaseSensitive(root, "tts_ws"), err, errcap)) {
+        return -1;
+    }
     return 0;
 }
 
@@ -698,7 +785,7 @@ void cli_config_free(cli_config_t *c)
         }
         cJSON_free(c->extra_body[i]);
     }
-    for (i = 0; i < 3; i++) {
+    for (i = 0; i < 4; i++) {
         if (c->speech_keys[i] != NULL) {
             cph_secure_zero(c->speech_keys[i], strlen(c->speech_keys[i]));
             free(c->speech_keys[i]);

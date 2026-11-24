@@ -28,6 +28,7 @@ ENTRY_POINTS = [
     "cph_stt_transcribe", "cph_tts_speak", "cph_tts_speak_ctx",
     "cph_stt_stream_open", "cph_stt_stream_feed", "cph_stt_stream_poll", "cph_stt_stream_finish",
     "cph_dialog_turn", "cph_dialog_turn_live", "cph_dialog_turn_stream", "cph_dialog_turn_live_stream",
+    "cph_tts_ws_open", "cph_tts_ws_poll", "cph_tts_ws_finish",
 ]
 
 # caller (function name, GCC clone suffixes stripped) -> callees of its indirect calls.
@@ -42,13 +43,14 @@ INDIRECT = {
     "answer_any": [CLOCK], "turn_rest": [CLOCK, "@user"], "turn_live": [CLOCK, "@user"],
     "forward_event": ["@user"],
     "run_attempt": [CLOCK, "@perform:", "anth_parse", "oai_parse"],
-    "run_stream_attempt": [CLOCK, "@perform:stream_chunk", "anth_parse", "oai_parse"],
+    "run_stream_attempt": [CLOCK, "@perform:stream_chunk,stream_idle", "anth_parse", "oai_parse"],
     "build_for": ["anth_build", "oai_build"],
     "stream_sse_event": ["anth_stream_event", "oai_stream_event"],
     "anth_stream_event": ["stream_text"], "oai_stream_event": ["stream_text"],
     "end_of_line": ["stream_sse_event"],
     "str_out": ["stream_speech_bytes"], "emit_prefix": ["stream_segment"],
-    "stream_segment": [CLOCK, "speak_segment", "@user"],
+    "stream_segment": [CLOCK, "speak_segment", "ws_segment", "@user"],
+    "stream_idle": [CLOCK, "ws_idle"],
     "stream_text": [CLOCK],
     "match_name": ["action_name_u", "mood_name_u", "sfx_name_u"],
     "enum_string_schema": ["action_name_u", "mood_name_u", "sfx_name_u"],
@@ -65,9 +67,14 @@ INDIRECT = {
     "cph_ws_recv": [CLOCK], "cph_ws_send": [CLOCK], "recv_until": [CLOCK, "@stream"],
     "send_frame": ["@stream", "@rng"], "write_all": [CLOCK, "@stream"],
     # cph_http1 (the device transport): its callbacks (on_chunk / body_read) are accounted by @perform
-    "fill": [CLOCK, "@stream"], "take": [], "deliver": [], "send_body": [], "cph_http1_close": ["@stream"],
+    "fill": [CLOCK, "@stream"], "take": [], "deliver": ["@user"], "send_body": [], "cph_http1_close": ["@stream"],
     "cph_http1_post": [CLOCK, "@stream"], "exchange": [CLOCK, "@stream"], "pool_post": [],
-    "cph_http1_pool_close": ["@stream"],
+    "cph_http1_pool_close": ["@stream"], "call_idle": [],
+    # WebSocket TTS: streamed message bytes -> scanner -> base64 -> whole frames -> sink
+    "cph_ws_parser_feed": ["on_ws_data"], "b64_char": ["deliver"], "out_flush": ["deliver"],
+    "cph_tws_scan_finish": ["deliver"], "cph_tws_scan_feed": ["deliver"],
+    "cph_tts_ws_poll": [CLOCK], "cph_tts_ws_open": [CLOCK], "cph_tts_ws_send_text": [CLOCK],
+    "cph_tts_ws_finish": [CLOCK], "cph_tts_ws_close_unused": [CLOCK], "send_raw": [CLOCK],
 }
 LIBC_HEAVY = {"snprintf", "vsnprintf", "sprintf", "strtod", "strtol", "strtoul", "sscanf", "printf", "fprintf"}
 CJSON_ALLOC = "@alloc"  # every indirect call inside cJSON.c is a global_hooks allocate / deallocate / reallocate

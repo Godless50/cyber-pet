@@ -86,6 +86,13 @@ cph_cli -c CONFIG bench-turn --n 20 --audio запись.wav [--live] [--fast] [
 печатает тела запросов с `"stream": true`. В конфигурации провайдера: `"stream": false` выключает стриминг,
 `"stall_timeout_ms"` — сколько ждать следующий байт потока (по умолчанию 3000).
 
+**TTS по WebSocket.** Раздел `"tts_ws"` (host, port, tls, voice_id/ключ по умолчанию из `"tts"`, model_id,
+language_code, output_format, inactivity_timeout_s, chunk_length_schedule, stability/similarity_boost/style/
+speed, keepalive_ms, preopen): `tts --ws "текст"` — одна сессия, предложения по очереди с `flush`, печатает время
+открытия сокета и «первый текст → первый звук»; `turn --stream --tts-ws` (и с `--live`, где сокет открывается
+заранее, пока звучит запись) и `bench-turn --stream --tts-ws`; `dump-request` печатает URL, upgrade-запрос
+(ключ скрыт) и первое сообщение.
+
 **Состояние робота.** Если в конфигурации нет раздела `"context"`, состояние робота считается неизвестным и
 движения из ответа не исполняются (ядро получает `NULL`, `ask` печатает `context: none …`). Чтобы видеть
 план движений, добавьте `"context": {}` (на полу, движение разрешено) или с нужными полями.

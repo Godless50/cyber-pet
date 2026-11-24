@@ -139,6 +139,58 @@ void cph_ws_parser_init(cph_ws_parser_t *p, uint8_t *msg_buf, size_t msg_cap)
     p->close_code = 1005;
 }
 
+void cph_ws_parser_set_sink(cph_ws_parser_t *p, void (*on_data)(void *user, const uint8_t *data, size_t len),
+                            void *user, uint64_t max_message)
+{
+    p->on_data = on_data;
+    p->data_user = user;
+    p->stream_cap = max_message;
+}
+
+/* Incremental UTF-8 validation of a streamed TEXT message (same rules as cph_utf8_valid, U+0000 allowed
+ * as in RFC 6455). false on the first invalid byte. */
+static bool u8_step(cph_ws_parser_t *p, const uint8_t *d, size_t n)
+{
+    size_t i;
+    for (i = 0; i < n; i++) {
+        uint8_t c = d[i];
+        if (p->u8_need > 0) {
+            if (c < p->u8_lo || c > p->u8_hi) {
+                return false;
+            }
+            p->u8_need--;
+            p->u8_lo = 0x80u;
+            p->u8_hi = 0xBFu;
+            continue;
+        }
+        p->u8_lo = 0x80u;
+        p->u8_hi = 0xBFu;
+        if (c < 0x80u) {
+            continue;
+        }
+        if (c >= 0xC2u && c <= 0xDFu) {
+            p->u8_need = 1;
+        } else if (c >= 0xE0u && c <= 0xEFu) {
+            p->u8_need = 2;
+            if (c == 0xE0u) {
+                p->u8_lo = 0xA0u;
+            } else if (c == 0xEDu) {
+                p->u8_hi = 0x9Fu;
+            }
+        } else if (c >= 0xF0u && c <= 0xF4u) {
+            p->u8_need = 3;
+            if (c == 0xF0u) {
+                p->u8_lo = 0x90u;
+            } else if (c == 0xF4u) {
+                p->u8_hi = 0x8Fu;
+            }
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
 static size_t header_need(const uint8_t *h, size_t have)
 {
     size_t need = 2;
@@ -230,8 +282,14 @@ static cph_wsp_event_t header_done(cph_ws_parser_t *p)
             p->in_message = true;
             p->msg_opcode = p->opcode;
             p->msg_len = 0;
+            p->stream_len = 0;
+            p->u8_need = 0;
         }
-        if (len > (uint64_t)(p->msg_cap - p->msg_len)) {
+        if (p->on_data != NULL) {
+            if (len > p->stream_cap - p->stream_len) {
+                return fail(p, 1009);
+            }
+        } else if (len > (uint64_t)(p->msg_cap - p->msg_len)) {
             return fail(p, 1009);
         }
     }
@@ -266,7 +324,7 @@ static cph_wsp_event_t frame_done(cph_ws_parser_t *p)
     }
     p->in_message = false;
     if (p->msg_opcode == CPH_WS_OP_TEXT) {
-        if (!ws_utf8_ok(p->msg, p->msg_len)) {
+        if (p->on_data != NULL ? p->u8_need != 0 : !ws_utf8_ok(p->msg, p->msg_len)) {
             return fail(p, 1007);
         }
         return CPH_WSP_TEXT;
@@ -308,6 +366,14 @@ cph_wsp_event_t cph_ws_parser_feed(cph_ws_parser_t *p, const uint8_t *data, size
             if (p->opcode >= 8u) {
                 memcpy(p->ctl + p->ctl_len, data + i, n);
                 p->ctl_len += n;
+            } else if (p->on_data != NULL) {
+                if (p->msg_opcode == CPH_WS_OP_TEXT && !u8_step(p, data + i, n)) {
+                    *consumed = i;
+                    return fail(p, 1007);
+                }
+                p->on_data(p->data_user, data + i, n);
+                p->stream_len += n;
+                p->msg_len = (size_t)p->stream_len;
             } else {
                 memcpy(p->msg + p->msg_len, data + i, n);
                 p->msg_len += n;
@@ -376,6 +442,12 @@ static uint32_t left_ms(const cph_ws_t *ws, uint32_t deadline)
 {
     int32_t d = (int32_t)(deadline - ws_now(ws));
     return d > 0 ? (uint32_t)d : 0u;
+}
+
+void cph_ws_set_stream_sink(cph_ws_t *ws, void (*on_data)(void *user, const uint8_t *data, size_t len), void *user,
+                            uint64_t max_message)
+{
+    cph_ws_parser_set_sink(&ws->parser, on_data, user, max_message);
 }
 
 void cph_ws_abort(cph_ws_t *ws)
@@ -684,10 +756,12 @@ static cph_ws_err_t send_close(cph_ws_t *ws, uint16_t code, uint32_t deadline)
 /* Control frames answered per recv call before it gives up with TIMEOUT (a ping / pong flood must not keep
  * the caller inside forever; the deadline is also checked on every iteration). */
 #define CPH_WS_MAX_CONTROL_PER_CALL 64u
+#define CPH_WS_DRAIN_READS 64u
+#define CPH_WS_DRAIN_MS 2u
 
 static cph_ws_err_t recv_until(cph_ws_t *ws, cph_ws_message_t *m, uint32_t deadline)
 {
-    unsigned controls = 0;
+    unsigned controls = 0, drained = 0;
     bool first_read = true;
     for (;;) {
         if (controls >= CPH_WS_MAX_CONTROL_PER_CALL) {
@@ -701,8 +775,8 @@ static cph_ws_err_t recv_until(cph_ws_t *ws, cph_ws_message_t *m, uint32_t deadl
             case CPH_WSP_TEXT:
             case CPH_WSP_BINARY:
                 m->type = ev == CPH_WSP_TEXT ? CPH_WS_OP_TEXT : CPH_WS_OP_BINARY;
-                m->data = ws->parser.msg;
-                m->len = ws->parser.msg_len;
+                m->data = ws->parser.on_data != NULL ? NULL : ws->parser.msg;
+                m->len = ws->parser.on_data != NULL ? (size_t)ws->parser.stream_len : ws->parser.msg_len;
                 return CPH_WS_OK;
             case CPH_WSP_PING:
                 controls++;
@@ -734,7 +808,14 @@ static cph_ws_err_t recv_until(cph_ws_t *ws, cph_ws_message_t *m, uint32_t deadl
             return CPH_WS_CLOSED;
         }
         if (!first_read && left_ms(ws, deadline) == 0) {
-            return CPH_WS_TIMEOUT; /* deadline checked on every iteration, not only after an idle read */
+            /* deadline checked on every iteration, not only after an idle read. Bytes that are already
+             * waiting are still taken (a poll with timeout 0 drains what has arrived), but only while the
+             * clock has not moved past the deadline by more than CPH_WS_DRAIN_MS and for at most
+             * CPH_WS_DRAIN_READS reads: a trickling or flooding peer cannot extend the call */
+            if (drained >= CPH_WS_DRAIN_READS || (int32_t)(ws_now(ws) - deadline) > (int32_t)CPH_WS_DRAIN_MS) {
+                return CPH_WS_TIMEOUT;
+            }
+            drained++;
         }
         first_read = false;
         {

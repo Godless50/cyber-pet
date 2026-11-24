@@ -446,6 +446,239 @@ static void test_null_context_fails_closed(void)
     CHECK_EQ(g_turn.reply->plan_len, 1);
 }
 
+/* ---- TTS over WebSocket in the streaming turn ---- */
+
+static fake_ws_server_t g_tws_srv;
+static cph_tts_ws_t g_tws;
+static cph_tts_ws_cfg_t g_tws_cfg;
+static uint8_t g_aud_frames[8][20000];
+static fs_event_t g_tws_ev[8];
+static uint32_t g_rng2 = 9;
+
+static size_t b64enc(const uint8_t *in, size_t n, char *out)
+{
+    static const char t[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t i, o = 0;
+    for (i = 0; i + 2 < n; i += 3) {
+        uint32_t w = ((uint32_t)in[i] << 16) | ((uint32_t)in[i + 1] << 8) | in[i + 2];
+        out[o++] = t[(w >> 18) & 63u];
+        out[o++] = t[(w >> 12) & 63u];
+        out[o++] = t[(w >> 6) & 63u];
+        out[o++] = t[w & 63u];
+    }
+    if (n - i == 1) {
+        out[o++] = t[(in[i] >> 2) & 63u];
+        out[o++] = t[(in[i] << 4) & 63u];
+        out[o++] = '=';
+        out[o++] = '=';
+    } else if (n - i == 2) {
+        out[o++] = t[(in[i] >> 2) & 63u];
+        out[o++] = t[((in[i] << 4) | (in[i + 1] >> 4)) & 63u];
+        out[o++] = t[(in[i + 1] << 2) & 63u];
+        out[o++] = '=';
+    }
+    out[o] = '\0';
+    return o;
+}
+
+static size_t audio_frame(uint8_t *out, size_t bytes, bool final_after)
+{
+    static char js[16000];
+    size_t k = 0, n;
+    k += (size_t)snprintf(js + k, sizeof(js) - k, "{\"audio\":\"");
+    k += b64enc(g_audio, bytes, js + k);
+    k += (size_t)snprintf(js + k, sizeof(js) - k, "\",\"alignment\":null}");
+    n = fs_frame(out, 0x81, (const uint8_t *)js, k);
+    if (final_after) {
+        n += fs_text(out + n, "{\"isFinal\":true}");
+    }
+    return n;
+}
+
+/* the TTS server: 3200 bytes of audio for every flushed text, 1600 + isFinal at the end of input;
+ * drop_on: 0 none, 1 drop at the first flush (before audio), 2 drop at the second flush (after audio) */
+static void setup_tws(int drop_on)
+{
+    size_t i;
+    fs_init(&g_tws_srv, &g_now);
+    memset(g_tws_ev, 0, sizeof(g_tws_ev));
+    for (i = 0; i < 6; i++) {
+        g_tws_ev[i].trig = FS_ON_TEXT;
+        g_tws_ev[i].text_contains = "\"flush\":true";
+        g_tws_ev[i].bytes = g_aud_frames[i];
+        g_tws_ev[i].len = audio_frame(g_aud_frames[i], 3200, false);
+    }
+    if (drop_on == 1) {
+        g_tws_ev[0].len = 0;
+        g_tws_ev[0].drop = true;
+    } else if (drop_on == 2) {
+        g_tws_ev[1].len = 0;
+        g_tws_ev[1].drop = true;
+    }
+    g_tws_ev[6].trig = FS_ON_TEXT;
+    g_tws_ev[6].text_contains = "{\"text\":\"\"}";
+    g_tws_ev[6].bytes = g_aud_frames[6];
+    g_tws_ev[6].len = audio_frame(g_aud_frames[6], 1600, true);
+    /* the end-of-input trigger must not be taken by the flush events: they need "flush" */
+    g_tws_srv.events = g_tws_ev;
+    g_tws_srv.nevents = 7;
+    g_tws_srv.echo_close = true;
+    cph_tts_ws_cfg_defaults(&g_tws_cfg);
+    g_tws_cfg.api_key = "el-key-0123";
+    g_tws_cfg.voice_id = "v1";
+}
+
+static cph_status_t turn_ws(const cph_context_t *ctx)
+{
+    cph_dialog_t d = dialog();
+    cph_mem_audio_t mem;
+    cph_audio_source_t src = cph_mem_audio_source(&mem, g_pcm, sizeof(g_pcm));
+    cph_audio_sink_t sk;
+    d.tts_ws_cfg = &g_tws_cfg;
+    d.tts_ws_stream = fs_stream(&g_tws_srv);
+    d.tts_ws = &g_tws;
+    d.rng = test_rng(&g_rng2);
+    sk.write = sink_w;
+    sk.user = NULL;
+    g_sink_bytes = 0;
+    return cph_dialog_turn_stream(&d, &src, 0, ctx, &sk, &g_turn);
+}
+
+static unsigned count_sub(const char *h, const char *n)
+{
+    unsigned c = 0;
+    while ((h = strstr(h, n)) != NULL) {
+        c++;
+        h++;
+    }
+    return c;
+}
+
+static void test_ws_tts_turn(void)
+{
+    setup(k_doc3, false, 1800);
+    setup_tws(0);
+    REQUIRE(turn_ws(&g_ctx) == CPH_OK);
+    CHECK_EQ(g_turn.llm.attempts[0].outcome, CPH_OUT_OK);
+    CHECK_EQ(g_turn.reply->plan_len, 1);
+    CHECK(g_turn.tts_ws_used);
+    CHECK(!g_turn.tts_ws_fallback);
+    CHECK_EQ(g_tts_srv.requests, 0);                  /* no HTTP TTS at all */
+    CHECK_EQ(g_tws_srv.connects, 1);                  /* ONE socket for the whole reply */
+    CHECK_EQ(count_sub(g_tws_srv.texts, "\"flush\":true"), 3); /* three sentences pushed */
+    CHECK(strstr(g_tws_srv.texts, "{\"text\":\"Привет, мой дорогой друг! \",\"flush\":true}") != NULL);
+    CHECK(strstr(g_tws_srv.texts, "{\"text\":\"\"}") != NULL);
+    CHECK_EQ(g_sink_bytes, 3u * 3200u + 1600u);
+    CHECK_EQ(g_turn.tts.audio_bytes, 3u * 3200u + 1600u);
+    CHECK_EQ(g_tws_srv.client_close_code, 1000);
+    CHECK(g_turn.end_to_first_audio_ms > 0);
+    CHECK(g_turn.end_to_first_audio_ms < g_turn.stt_ms + g_turn.llm_ms);
+    printf("    ws tts: open %u ms, first text -> first audio %u ms, end of speech -> first audio %u ms\n",
+           (unsigned)g_turn.tts_ws_open_ms, (unsigned)g_turn.tts_ws_text_to_audio_ms,
+           (unsigned)g_turn.end_to_first_audio_ms);
+    /* socket drops before any audio: the text goes to HTTP, nothing lost */
+    setup(k_doc3, false, 200);
+    setup_tws(1);
+    REQUIRE(turn_ws(&g_ctx) == CPH_OK);
+    CHECK(g_turn.tts_ws_fallback);
+    CHECK(g_tts_srv.requests >= 1);
+    CHECK_EQ(g_turn.reply->plan_len, 1);
+    CHECK(!g_turn.tts_dead);
+    CHECK(g_sink_bytes >= 2u * 3200u);
+    /* socket drops after audio started: partial voice, never restarted over HTTP */
+    setup(k_doc3, false, 200);
+    setup_tws(2);
+    REQUIRE(turn_ws(&g_ctx) == CPH_OK);
+    CHECK(g_turn.tts_dead);
+    CHECK(!g_turn.tts_ws_fallback);
+    CHECK_EQ(g_tts_srv.requests, 0);
+    CHECK(g_sink_bytes > 0 && g_sink_bytes <= 3200u); /* what arrived before the drop, nothing repeated */
+    CHECK_EQ(g_sink_bytes % 2u, 0);
+    CHECK_EQ(g_turn.llm.attempts[0].outcome, CPH_OUT_OK); /* the LLM answer itself is fine */
+    /* the LLM stream dies after sentence 1: the delivered text is still finished over the socket */
+    setup(k_doc3, true, 200);
+    setup_tws(0);
+    REQUIRE(turn_ws(&g_ctx) == CPH_OK);
+    CHECK(g_turn.llm.partial);
+    CHECK_EQ(g_turn.reply->plan_len, 0);
+    CHECK(strstr(g_tws_srv.texts, "{\"text\":\"\"}") != NULL);
+    CHECK(g_sink_bytes >= 3200u + 1600u);
+}
+
+/* pre-open in a live turn, then the answer is canned (provider error): the socket is closed cleanly
+ * without any text - nothing to generate, nothing billed */
+static void test_ws_preopen_then_canned(void)
+{
+    static fs_event_t ev[1];
+    static uint8_t fin[1024];
+    static const char fin_json[] =
+        "{\"type\":\"Results\",\"channel_index\":[0,1],\"duration\":0.4,\"start\":0.0,\"is_final\":true,"
+        "\"speech_final\":true,\"from_finalize\":true,\"channel\":{\"alternatives\":[{\"transcript\":\"Привет!\","
+        "\"confidence\":0.95,\"words\":[]}]},\"metadata\":{\"request_id\":\"r\"}}";
+    static const char k500[] = "HTTP/1.1 500 Internal\r\nContent-Length: 2\r\n\r\n{}";
+    cph_dialog_t d;
+    cph_live_audio_t a;
+    cph_audio_sink_t sk;
+    setup(k_doc3, false, 200);
+    memset(g_llm_script, 0, sizeof(g_llm_script));
+    g_llm_script[0].bytes = k500;
+    g_llm_script[1].bytes = k500;
+    fh_init(&g_llm_srv, &g_now, g_llm_script, 2);
+    setup_tws(0);
+    d = dialog();
+    fs_init(&g_ws_srv, &g_now);
+    memset(ev, 0, sizeof(ev));
+    ev[0].trig = FS_ON_TEXT;
+    ev[0].text_contains = "Finalize";
+    ev[0].bytes = fin;
+    ev[0].len = fs_text(fin, fin_json);
+    g_ws_srv.events = ev;
+    g_ws_srv.nevents = 1;
+    cph_stt_stream_cfg_defaults(&g_live_cfg);
+    d.live_cfg = &g_live_cfg;
+    d.live_stream = fs_stream(&g_ws_srv);
+    d.rng = test_rng(&g_rng);
+    d.live = &g_live;
+    d.tts_ws_cfg = &g_tws_cfg;
+    d.tts_ws_stream = fs_stream(&g_tws_srv);
+    d.tts_ws = &g_tws;
+    d.tts_ws_preopen = true;
+    memset(&a, 0, sizeof(a));
+    a.read = mic_read;
+    a.keep = g_keep;
+    a.keep_cap = sizeof(g_keep);
+    g_mic_pos = 0;
+    sk.write = sink_w;
+    sk.user = NULL;
+    g_sink_bytes = 0;
+    REQUIRE(cph_dialog_turn_live_stream(&d, &a, &g_ctx, &sk, &g_turn) == CPH_OK);
+    CHECK(g_turn.tts_ws_preopened);
+    CHECK_EQ(g_turn.llm.source, CPH_SRC_CANNED);
+    CHECK_EQ(g_tws_srv.connects, 1);
+    CHECK_STR(g_tws_srv.texts, "{\"text\":\" \"}\n{\"text\":\"\"}\n"); /* init + end of input, no text */
+    CHECK_EQ(g_tws_srv.client_close_code, 1000);
+    CHECK_EQ(g_sink_bytes, 0);
+    /* the same with an answer: the handshake happened while the user spoke */
+    setup(k_doc3, false, 200);
+    setup_tws(0);
+    fs_init(&g_ws_srv, &g_now);
+    g_ws_srv.events = ev;
+    g_ws_srv.nevents = 1;
+    d.live_stream = fs_stream(&g_ws_srv);
+    d.tts_ws_stream = fs_stream(&g_tws_srv);
+    g_tws_srv.connect_delay_ms = 400; /* TCP + TLS + upgrade */
+    g_mic_pos = 0;
+    REQUIRE(cph_dialog_turn_live_stream(&d, &a, &g_ctx, &sk, &g_turn) == CPH_OK);
+    CHECK(g_turn.tts_ws_preopened);
+    CHECK(g_turn.tts_ws_open_ms >= 400);
+    CHECK(g_turn.tts_ws_used);
+    CHECK_EQ(g_turn.reply->plan_len, 1);
+    /* the 400 ms are not in end of speech -> first audio (they were spent before the end of speech) */
+    printf("    pre-opened ws tts: open %u ms (while the user spoke), end of speech -> first audio %u ms\n",
+           (unsigned)g_turn.tts_ws_open_ms, (unsigned)g_turn.end_to_first_audio_ms);
+    CHECK(g_turn.end_to_first_audio_ms < g_turn.stt_ms + g_turn.llm_first_segment_ms + 300u);
+}
+
 int main(void)
 {
     heap_meter_install();
@@ -453,6 +686,8 @@ int main(void)
     RUN(test_long_answer_and_turn_deadline);
     RUN(test_partial_over_real_transport);
     RUN(test_null_context_fails_closed);
+    RUN(test_ws_tts_turn);
+    RUN(test_ws_preopen_then_canned);
     free(g_ws);
     CHECK_EQ(heap_meter_live_blocks(), 0);
     return test_summary("test_integration");

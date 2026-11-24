@@ -36,6 +36,9 @@ typedef struct {
     cph_esp_transport_t transport;     /* LLM + STT REST */
     cph_esp_transport_t tts_transport; /* TTS: a second connection, used while the LLM stream is open */
     cph_esp_stream_t stream;           /* live STT WebSocket */
+    cph_esp_stream_t tts_stream;       /* TTS WebSocket (ElevenLabs stream-input) */
+    cph_tts_ws_t tts_ws;
+    cph_tts_ws_cfg_t tts_ws_cfg;
     cph_stream_state_t stream_state;
     cph_context_t ctx;                 /* robot state for the turn (lifted, inhibited, battery, ...) */
     cph_stt_t stt;
@@ -110,6 +113,10 @@ static void turn_task(void *arg)
         return;
     }
     cph_esp_stream_init(&a->stream);
+    cph_esp_stream_init(&a->tts_stream);
+    cph_tts_ws_cfg_defaults(&a->tts_ws_cfg);
+    a->tts_ws_cfg.api_key = k_key_placeholder;
+    a->tts_ws_cfg.voice_id = "VOICE_ID_FROM_ELEVENLABS";
     cph_harness_config_defaults(&hc);
     hc.providers = providers;
     hc.provider_count = 2;
@@ -161,6 +168,10 @@ static void turn_task(void *arg)
         d.rng = cph_esp_rng();
         d.live = &a->live;
         d.stream_state = &a->stream_state;
+        d.tts_ws_cfg = &a->tts_ws_cfg;          /* one TTS socket per reply, HTTP as the fallback */
+        d.tts_ws_stream = cph_esp_stream_iface(&a->tts_stream);
+        d.tts_ws = &a->tts_ws;
+        d.tts_ws_preopen = true;                /* handshake while the user is still speaking */
         memset(&mic, 0, sizeof(mic));
         mic.read = mic_read;
         mic.keep = a->keep;
@@ -176,6 +187,8 @@ static void turn_task(void *arg)
                  cph_stt_path_name(a->turn.stt_path), (unsigned)a->turn.stt_ms, (unsigned)a->turn.llm_ms,
                  (unsigned)a->turn.tts_ttfb_ms, (unsigned)a->turn.end_to_first_audio_ms);
     }
+    ESP_LOGI(TAG, "tts socket session %u B; ws tts config %s", (unsigned)sizeof(a->tts_ws),
+             cph_status_name(cph_tts_ws_cfg_validate(&a->tts_ws_cfg)));
     ESP_LOGI(TAG, "turn task stack: %u of %u bytes never used", (unsigned)uxTaskGetStackHighWaterMark(NULL),
              (unsigned)CPH_TURN_TASK_STACK);
     cph_esp_transport_deinit(&a->transport);

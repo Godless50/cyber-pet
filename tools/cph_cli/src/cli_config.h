@@ -12,6 +12,7 @@
 #include "cph_stt.h"
 #include "cph_stt_stream.h"
 #include "cph_tts.h"
+#include "cph_tts_ws.h"
 
 typedef struct {
     cph_provider_t providers[CPH_MAX_PROVIDERS];
@@ -39,8 +40,11 @@ typedef struct {
     cph_tts_cfg_t tts;
     uint32_t tts_deadline_ms;
     char *extra_tts_body;
-    char *speech_keys[3]; /* stt, live, tts (heap, wiped) */
-    const char *speech_key_env[3];
+    char *speech_keys[4]; /* stt, live, tts, tts_ws (heap, wiped) */
+    const char *speech_key_env[4];
+    bool has_tts_ws;
+    cph_tts_ws_cfg_t tts_ws;
+    bool tts_ws_preopen;
     void *root; /* cJSON DOM; all config strings point into it */
 } cli_config_t;
 
