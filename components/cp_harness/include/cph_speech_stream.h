@@ -1,0 +1,108 @@
+/*
+ * Early speech from a growing JSON document:
+ *
+ * cph_jscan - streaming JSON scanner that tracks the top-level object keys and string state (escapes,
+ *   \uXXXX incl. surrogate pairs, strings in other fields that contain the text "speech_ru", nested
+ *   objects / arrays) and emits the DECODED bytes of the first top-level "speech_ru" string value as
+ *   they arrive. Field order is not assumed. Bytes before the first '{' (markdown fences) are skipped.
+ *   It never builds a DOM and allocates nothing.
+ *
+ * cph_segmenter - cuts the emitted speech into sentences for TTS: at . ! ? U+2026 and newline when the
+ *   terminator run is followed by whitespace (so "3.5" and "т.е." are not cuts), closing quotes /
+ *   brackets stay with their sentence, short abbreviations (word <= 2 letters before '.') are not cut,
+ *   segments shorter than min_chars are merged with the next one, a sentence longer than max_chars is
+ *   cut at its last space. Each segment gets the same treatment as the final validator: leading
+ *   whitespace of the whole speech dropped, control characters -> space, valid UTF-8, never cut inside a
+ *   code point, the cumulative byte / char caps of cph_contract_limits_t never exceeded (a segment that
+ *   would exceed them is held back; the final document decides). Trailing whitespace is never emitted
+ *   at the end of a segment - it is carried to the start of the next one, so the concatenation of all
+ *   segments equals the validated speech_ru exactly.
+ */
+#ifndef CPH_SPEECH_STREAM_H
+#define CPH_SPEECH_STREAM_H
+
+#include "cph_contract.h"
+#include "cph_types.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef void (*cph_bytes_cb)(void *user, const char *bytes, size_t len);
+
+typedef enum {
+    CPH_JS_BEFORE = 0, /* before the top-level '{' */
+    CPH_JS_KEY_OR_END, /* top level: expecting a key string or '}' */
+    CPH_JS_KEY,        /* inside a top-level key string */
+    CPH_JS_COLON,
+    CPH_JS_VALUE,      /* expecting a top-level value */
+    CPH_JS_STR,        /* inside a top-level string value */
+    CPH_JS_NESTED,     /* inside a nested object / array (depth > 1) or a scalar */
+    CPH_JS_AFTER_VALUE,/* expecting ',' or '}' */
+    CPH_JS_DONE,       /* top-level object closed */
+    CPH_JS_ERROR
+} cph_jscan_state_t;
+
+typedef struct {
+    cph_jscan_state_t state;
+    unsigned depth;        /* nesting depth inside NESTED */
+    bool in_str;           /* inside a string within NESTED / scalar */
+    bool esc;              /* previous char was a backslash */
+    uint8_t uni_left;      /* hex digits still expected of \uXXXX */
+    uint32_t uni;
+    uint32_t hi_surrogate; /* pending high surrogate (0 = none) */
+    bool expect_low;       /* a \u low surrogate must follow */
+    char key[16];
+    size_t key_len;
+    bool key_overflow;
+    bool target;           /* current top-level string is the speech_ru value */
+    bool speech_seen;      /* speech_ru value started */
+    bool speech_done;      /* speech_ru value closed */
+    bool speech_not_string;
+    cph_bytes_cb emit;
+    void *user;
+    size_t emitted_bytes;
+} cph_jscan_t;
+
+void cph_jscan_init(cph_jscan_t *s, cph_bytes_cb emit, void *user);
+void cph_jscan_feed(cph_jscan_t *s, const char *text, size_t len);
+
+typedef struct {
+    uint16_t min_chars; /* default 20 */
+    uint16_t max_chars; /* default 140 */
+} cph_segmenter_cfg_t;
+
+cph_segmenter_cfg_t cph_segmenter_defaults(void);
+
+/* Return false to stop further segments (e.g. the speaker refused audio). */
+typedef bool (*cph_segment_cb)(void *user, const char *text, size_t len);
+
+#define CPH_SEG_BUF_BYTES (CPH_SPEECH_MAX_BYTES + 8u)
+
+typedef struct {
+    cph_segmenter_cfg_t cfg;
+    cph_contract_limits_t limits;
+    cph_segment_cb cb;
+    void *user;
+    char buf[CPH_SEG_BUF_BYTES]; /* pending text (already cleaned) */
+    size_t len;
+    uint8_t utf8_pending[4];     /* incomplete UTF-8 sequence at the end of the input so far */
+    size_t utf8_len;
+    bool started;                /* leading whitespace already skipped */
+    bool blocked;                /* invalid UTF-8 / caps reached / callback refused: no more segments */
+    bool cb_refused;
+    size_t out_bytes, out_chars; /* emitted so far */
+    uint32_t segments;
+} cph_segmenter_t;
+
+void cph_segmenter_init(cph_segmenter_t *g, const cph_segmenter_cfg_t *cfg, const cph_contract_limits_t *limits,
+                        cph_segment_cb cb, void *user);
+void cph_segmenter_feed(cph_segmenter_t *g, const char *bytes, size_t len);
+/* End of the speech string: emits what is pending (trailing whitespace trimmed). */
+void cph_segmenter_finish(cph_segmenter_t *g);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

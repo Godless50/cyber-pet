@@ -20,6 +20,8 @@ typedef struct {
     size_t body_len;         /* 0 = strlen(body); set for binary bodies */
     size_t chunk;            /* streamed delivery chunk size pattern seed (0 = whole body at once) */
     size_t fail_after_bytes; /* streamed: CPH_TR_IO after this many delivered bytes (0 = never) */
+    size_t stall_after_bytes;/* streamed: silence after this many bytes -> stall timeout (0 = never) */
+    uint32_t chunk_gap_ms;   /* streamed: clock advance between chunks */
 } fake_extra_t;
 
 typedef struct {
@@ -44,6 +46,8 @@ typedef struct {
     const char *secret_ptr;
     size_t secret_len;
     size_t pull_chunk;       /* body_read pull size (0 = 7, odd on purpose) */
+    uint32_t *nowp;          /* clock to advance (default &now; point several fakes at one clock) */
+    uint32_t stalls[FAKE_MAX_CALLS];
     size_t chunks_delivered;
 } fake_net_t;
 

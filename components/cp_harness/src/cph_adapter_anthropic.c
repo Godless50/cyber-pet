@@ -143,6 +143,9 @@ static cph_status_t anth_build(const cph_provider_cfg_t *cfg, const cph_prompt_p
                  schema != NULL && cph_add_schema_ref(fmt, schema);
         }
     }
+    if (ok && req->stream) {
+        ok = cJSON_AddItemToObjectCS(root, "stream", cJSON_CreateTrue());
+    }
     if (ok && o->thinking != CPH_THINKING_OMIT) {
         cJSON *th = cJSON_AddObjectToObject(root, "thinking");
         ok = th != NULL && cJSON_AddItemToObjectCS(th, "type", cJSON_CreateStringReference(
@@ -258,4 +261,105 @@ static void anth_parse(const cph_provider_cfg_t *cfg, int status, const char *bo
     cJSON_Delete(root);
 }
 
-const cph_adapter_t cph_adapter_anthropic = {"anthropic", anth_build, anth_parse};
+/*
+ * Streaming (`"stream": true`). SSE events per the claude-api skill (Raw SSE Format: message_start,
+ * content_block_start, content_block_delta with text_delta, content_block_stop, message_delta with
+ * stop_reason + usage, message_stop) and the official Python SDK anthropic 2.13.0 (_streaming.py:
+ * `ping` events are skipped, an `error` event carries an error body; types/raw_content_block_delta.py:
+ * delta types text_delta, input_json_delta, citations_delta, thinking_delta, signature_delta).
+ * With output_config.format the contract JSON arrives as text_delta in a "text" block; thinking blocks
+ * (thinking_delta / signature_delta) are counted and ignored.
+ */
+static void anth_stream_event(const cph_provider_cfg_t *cfg, const char *event, const char *data, size_t len,
+                              cph_stream_out_t *out)
+{
+    bool tc;
+    cJSON *root;
+    const char *type;
+    out->events++;
+    if (strcmp(event, "ping") == 0) {
+        out->pings++;
+        return;
+    }
+    root = cph_json_parse_limited(data, len, &tc);
+    if (!cJSON_IsObject(root)) {
+        cJSON_Delete(root);
+        out->ignored++;
+        return;
+    }
+    type = cph_json_get_str(root, "type");
+    if (type == NULL) {
+        type = event;
+    }
+    if (strcmp(event, "error") == 0 || strcmp(type, "error") == 0) {
+        const cJSON *err = cJSON_GetObjectItemCaseSensitive(root, "error");
+        const char *et = cph_json_get_str(err, "type");
+        const char *em = cph_json_get_str(err, "message");
+        out->done = true;
+        out->outcome = CPH_OUT_PROTOCOL;
+        if (et != NULL) {
+            cph_copy_clipped(out->error_type, sizeof(out->error_type), et, strlen(et));
+            if (strcmp(et, "overloaded_error") == 0 || strcmp(et, "api_error") == 0) {
+                out->outcome = CPH_OUT_HTTP_SERVER;
+            } else if (strcmp(et, "rate_limit_error") == 0) {
+                out->outcome = CPH_OUT_HTTP_RATE_LIMIT;
+            }
+        }
+        if (em != NULL) {
+            cph_copy_clipped(out->error_message, sizeof(out->error_message), em, strlen(em));
+            cph_redact_secret(out->error_message, cfg->api_key);
+        }
+    } else if (strcmp(type, "message_start") == 0) {
+        const cJSON *u = cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(root, "message"), "usage");
+        if (cJSON_IsObject(u)) {
+            out->usage.reported = cph_json_get_u32(u, "input_tokens", &out->usage.input_tokens) || out->usage.reported;
+            (void)cph_json_get_u32(u, "cache_read_input_tokens", &out->usage.cache_read_input_tokens);
+            (void)cph_json_get_u32(u, "cache_creation_input_tokens", &out->usage.cache_creation_input_tokens);
+        }
+    } else if (strcmp(type, "content_block_delta") == 0) {
+        const cJSON *d = cJSON_GetObjectItemCaseSensitive(root, "delta");
+        const char *dt = cph_json_get_str(d, "type");
+        if (dt != NULL && strcmp(dt, "text_delta") == 0) {
+            const char *t = cph_json_get_str(d, "text");
+            if (t != NULL && out->on_text != NULL) {
+                out->on_text(out->user, t, strlen(t));
+            }
+        } else if (dt != NULL && (strcmp(dt, "thinking_delta") == 0 || strcmp(dt, "signature_delta") == 0)) {
+            out->thinking_deltas++;
+        } else {
+            out->ignored++;
+        }
+    } else if (strcmp(type, "message_delta") == 0) {
+        const cJSON *d = cJSON_GetObjectItemCaseSensitive(root, "delta");
+        const char *sr = cph_json_get_str(d, "stop_reason");
+        const cJSON *u = cJSON_GetObjectItemCaseSensitive(root, "usage");
+        if (cJSON_IsObject(u)) {
+            out->usage.reported = cph_json_get_u32(u, "output_tokens", &out->usage.output_tokens) || out->usage.reported;
+        }
+        if (sr != NULL) {
+            out->got_stop = true;
+            if (strcmp(sr, "end_turn") == 0 || strcmp(sr, "stop_sequence") == 0) {
+                out->outcome = CPH_OUT_OK;
+            } else if (strcmp(sr, "max_tokens") == 0) {
+                out->outcome = CPH_OUT_TRUNCATED;
+            } else if (strcmp(sr, "refusal") == 0) {
+                const cJSON *sd = cJSON_GetObjectItemCaseSensitive(d, "stop_details");
+                const char *cat = cJSON_IsObject(sd) ? cph_json_get_str(sd, "category") : NULL;
+                out->outcome = CPH_OUT_REFUSED;
+                if (cat != NULL) {
+                    cph_copy_clipped(out->error_type, sizeof(out->error_type), cat, strlen(cat));
+                }
+            } else {
+                out->outcome = CPH_OUT_PROTOCOL;
+                cph_copy_clipped(out->error_type, sizeof(out->error_type), sr, strlen(sr));
+            }
+        }
+    } else if (strcmp(type, "message_stop") == 0) {
+        out->done = true;
+    } else if (strcmp(type, "content_block_start") != 0 && strcmp(type, "content_block_stop") != 0) {
+        out->ignored++;
+    }
+    cJSON_Delete(root);
+}
+
+const cph_adapter_t cph_adapter_anthropic = {"anthropic", anth_build, anth_parse, anth_stream_event};

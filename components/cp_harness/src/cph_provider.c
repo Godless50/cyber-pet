@@ -30,6 +30,9 @@ void cph_provider_cfg_defaults(cph_provider_cfg_t *cfg)
     cfg->openai.auth_prefix = "Bearer ";
     cfg->openai.response_format = CPH_RF_JSON_OBJECT;
     cfg->openai.max_tokens_field = "max_tokens";
+    cfg->openai.stream_include_usage = false;
+    cfg->stream = true;
+    cfg->stall_timeout_ms = 3000;
 }
 
 const char *cph_outcome_name(cph_outcome_t o)
@@ -123,7 +126,9 @@ cph_status_t cph_provider_validate(const cph_provider_t *p)
         return CPH_ERR_ARG;
     }
     c = &p->cfg;
-    if (p->adapter == NULL || p->adapter->build_request == NULL || p->adapter->parse_response == NULL) {
+    if (p->adapter == NULL || p->adapter->build_request == NULL || p->adapter->parse_response == NULL ||
+        (c->stream && p->adapter->stream_event == NULL) || (c->stream && (c->stall_timeout_ms < 100 ||
+                                                                          c->stall_timeout_ms > 120000))) {
         return CPH_ERR_CONFIG;
     }
     if (!non_empty(c->name) || !non_empty(c->model) || !header_safe(c->model, false, 128) ||

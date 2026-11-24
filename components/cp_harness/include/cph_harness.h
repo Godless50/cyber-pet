@@ -37,6 +37,8 @@
 #include "cph_contract.h"
 #include "cph_prompt.h"
 #include "cph_provider.h"
+#include "cph_speech_stream.h"
+#include "cph_sse.h"
 #include "cph_transport.h"
 #include "cph_types.h"
 
@@ -76,6 +78,11 @@ typedef struct {
     uint8_t steps_dropped;
     cph_contract_result_t contract; /* for INVALID_CONTRACT */
     char error_type[48];
+    /* streaming (cph_harness_ask_stream) */
+    bool streamed;        /* SSE request */
+    uint32_t ttft_ms;     /* request sent -> first model text delta (0 = none) */
+    uint32_t ttfs_ms;     /* request sent -> first speech segment delivered (0 = none) */
+    uint16_t segments;    /* speech segments delivered during this attempt */
 } cph_attempt_t;
 
 typedef struct {
@@ -88,6 +95,12 @@ typedef struct {
     uint8_t attempt_count;
     uint32_t total_ms;
     cph_usage_t usage;           /* of the answering attempt */
+    /* streaming (cph_harness_ask_stream) */
+    bool partial;                /* speech was delivered, then the attempt failed: reply holds only the
+                                    spoken speech (default mood, no motions); not stored in history */
+    bool speech_mismatch;        /* complete document disagreed with the incremental speech */
+    uint16_t segments;           /* speech segments delivered in total */
+    uint32_t first_segment_ms;   /* ask start -> first segment (0 = none) */
 } cph_result_t;
 
 typedef struct {
@@ -120,7 +133,7 @@ typedef struct {
     uint32_t open_until_ms;
 } cph_breaker_t;
 
-typedef struct {
+typedef struct cph_harness_s {
     cph_harness_config_t cfg;
     cph_provider_t providers[CPH_MAX_PROVIDERS];
     cph_breaker_t breakers[CPH_MAX_PROVIDERS];
@@ -139,6 +152,52 @@ typedef struct {
     bool initialised;
 } cph_harness_t;
 
+/*
+ * ---- Streaming ask (SSE) ----
+ * cph_harness_ask_stream streams the answer of providers with cfg.stream (others use the buffered
+ * request) and delivers `speech_ru` sentence by sentence through on_segment WHILE the document is
+ * still being generated. Safety rules:
+ *   - mood, eye colour, sfx and motions are only returned (in *out) after the whole document passed
+ *     the contract validator;
+ *   - an attempt that delivered at least one segment is COMMITTED: no retry and no fallback provider
+ *     may replace it (the robot must not say two different answers). If it then fails (stream dies,
+ *     stall, invalid / truncated / refused document, or the document disagrees with the incremental
+ *     speech) the result is `partial`: reply.speech = what was spoken, neutral mood, no motions, and the
+ *     turn is NOT stored in the history;
+ *   - before the first segment the normal retry -> next provider -> canned chain applies within the
+ *     same total deadline;
+ *   - on success the concatenation of all delivered segments equals reply.speech (the tail that was
+ *     held back during streaming is delivered after validation).
+ * on_segment runs inside the transport callback (network task); see cph_dialog.h for how TTS is driven
+ * from it. Return false to stop receiving segments (the answer is still completed and validated).
+ */
+typedef struct {
+    bool (*on_segment)(void *user, const char *text, size_t len, uint32_t index);
+    void *user;
+    cph_segmenter_cfg_t segmenter;
+} cph_stream_callbacks_t;
+
+/* Per-call streaming state (~20 KB, caller-allocated; may live in PSRAM). */
+typedef struct {
+    cph_sse_t sse;
+    cph_jscan_t scan;
+    cph_segmenter_t seg;
+    cph_stream_out_t sout;
+    struct cph_harness_s *h;
+    const cph_stream_callbacks_t *cb;
+    cph_attempt_t *attempt;
+    cph_result_t *result;
+    uint32_t t0;
+    uint32_t ask_start;
+    size_t text_len;
+    size_t text_cap;
+    bool text_overflow;
+    bool committed;
+    bool user_stopped;
+    char spoken[CPH_SPEECH_MAX_BYTES + 1];
+    size_t spoken_len;
+} cph_stream_state_t;
+
 /* Validates the configuration (providers via cph_provider_validate) and builds the static prompt. */
 cph_status_t cph_harness_init(cph_harness_t *h, const cph_harness_config_t *cfg);
 
@@ -149,6 +208,11 @@ cph_status_t cph_harness_init(cph_harness_t *h, const cph_harness_config_t *cfg)
  */
 cph_status_t cph_harness_ask(cph_harness_t *h, const cph_context_t *ctx, const char *user_text, size_t len,
                              cph_result_t *out);
+
+/* Streaming variant (see above). Same return contract as cph_harness_ask. */
+cph_status_t cph_harness_ask_stream(cph_harness_t *h, cph_stream_state_t *st, const cph_context_t *ctx,
+                                    const char *user_text, size_t len, const cph_stream_callbacks_t *cb,
+                                    cph_result_t *out);
 
 void cph_harness_history_clear(cph_harness_t *h);
 const cph_history_t *cph_harness_history(const cph_harness_t *h);

@@ -105,6 +105,13 @@ static cph_status_t oai_build(const cph_provider_cfg_t *cfg, const cph_prompt_pa
                  cph_add_schema_ref(js, schema);
         }
     }
+    if (ok && req->stream) {
+        ok = cJSON_AddItemToObjectCS(root, "stream", cJSON_CreateTrue());
+        if (ok && o->stream_include_usage) {
+            cJSON *so = cJSON_AddObjectToObject(root, "stream_options");
+            ok = so != NULL && cJSON_AddItemToObjectCS(so, "include_usage", cJSON_CreateTrue());
+        }
+    }
     if (ok && !cph_merge_extra_body(root, cfg->extra_body_json)) {
         cJSON_Delete(root);
         return CPH_ERR_CONFIG;
@@ -205,4 +212,98 @@ static void oai_parse(const cph_provider_cfg_t *cfg, int status, const char *bod
     cJSON_Delete(root);
 }
 
-const cph_adapter_t cph_adapter_openai_compat = {"openai_compat", oai_build, oai_parse};
+/*
+ * Streaming (`"stream": true`): `data: {chat.completion.chunk}` lines with choices[0].delta.content /
+ * refusal and choices[0].finish_reason, terminated by `data: [DONE]`; with
+ * stream_options.include_usage a last chunk carries usage and empty choices; a mid-stream error is a
+ * data object with an "error" member. Source: official Python SDK openai 3.58.0 (_streaming.py,
+ * types/chat/chat_completion_chunk.py, chat_completion_stream_options_param.py).
+ * `reasoning_content` deltas (DeepSeek-style reasoning) are counted and ignored [НЕ ПРОВЕРЕНО].
+ */
+static void oai_stream_event(const cph_provider_cfg_t *cfg, const char *event, const char *data, size_t len,
+                             cph_stream_out_t *out)
+{
+    bool tc;
+    cJSON *root;
+    const cJSON *c0, *delta, *err, *fin;
+    (void)event;
+    out->events++;
+    if (len >= 6 && strncmp(data, "[DONE]", 6) == 0) {
+        out->done = true;
+        return;
+    }
+    root = cph_json_parse_limited(data, len, &tc);
+    if (!cJSON_IsObject(root)) {
+        cJSON_Delete(root);
+        out->ignored++;
+        return;
+    }
+    err = cJSON_GetObjectItemCaseSensitive(root, "error");
+    if (err != NULL && !cJSON_IsNull(err)) {
+        const char *et = cph_json_get_str(err, "type");
+        const char *em = cph_json_get_str(err, "message");
+        if (et == NULL) {
+            et = cph_json_get_str(err, "code");
+        }
+        out->done = true;
+        out->outcome = (et != NULL && (strcmp(et, "server_error") == 0 || strcmp(et, "overloaded_error") == 0))
+                           ? CPH_OUT_HTTP_SERVER
+                           : CPH_OUT_PROTOCOL;
+        if (et != NULL) {
+            cph_copy_clipped(out->error_type, sizeof(out->error_type), et, strlen(et));
+        }
+        if (em != NULL) {
+            cph_copy_clipped(out->error_message, sizeof(out->error_message), em, strlen(em));
+            cph_redact_secret(out->error_message, cfg->api_key);
+        }
+        cJSON_Delete(root);
+        return;
+    }
+    {
+        const cJSON *u = cJSON_GetObjectItemCaseSensitive(root, "usage");
+        if (cJSON_IsObject(u)) {
+            const cJSON *det = cJSON_GetObjectItemCaseSensitive(u, "prompt_tokens_details");
+            out->usage.reported = cph_json_get_u32(u, "prompt_tokens", &out->usage.input_tokens) || out->usage.reported;
+            (void)cph_json_get_u32(u, "completion_tokens", &out->usage.output_tokens);
+            if (cJSON_IsObject(det)) {
+                (void)cph_json_get_u32(det, "cached_tokens", &out->usage.cache_read_input_tokens);
+            }
+        }
+    }
+    c0 = cJSON_GetArrayItem(cJSON_GetObjectItemCaseSensitive(root, "choices"), 0);
+    delta = cJSON_GetObjectItemCaseSensitive(c0, "delta");
+    if (cJSON_IsObject(delta)) {
+        const cJSON *content = cJSON_GetObjectItemCaseSensitive(delta, "content");
+        const cJSON *refusal = cJSON_GetObjectItemCaseSensitive(delta, "refusal");
+        if (cJSON_IsString(content) && content->valuestring[0] != '\0' && out->on_text != NULL) {
+            out->on_text(out->user, content->valuestring, strlen(content->valuestring));
+        }
+        if (cJSON_IsString(cJSON_GetObjectItemCaseSensitive(delta, "reasoning_content"))) {
+            out->reasoning_deltas++;
+        }
+        if (cJSON_IsString(refusal) && refusal->valuestring[0] != '\0') {
+            out->got_stop = true;
+            out->outcome = CPH_OUT_REFUSED;
+        }
+    }
+    fin = cJSON_GetObjectItemCaseSensitive(c0, "finish_reason");
+    if (cJSON_IsString(fin) && out->outcome != CPH_OUT_REFUSED) {
+        const char *f = fin->valuestring;
+        out->got_stop = true;
+        if (strcmp(f, "length") == 0) {
+            out->outcome = CPH_OUT_TRUNCATED;
+        } else if (strcmp(f, "content_filter") == 0) {
+            out->outcome = CPH_OUT_REFUSED;
+        } else if (strcmp(f, "tool_calls") == 0 || strcmp(f, "function_call") == 0) {
+            out->outcome = CPH_OUT_PROTOCOL;
+        } else {
+            out->outcome = CPH_OUT_OK; /* "stop" or a non-standard reason of a compatible server */
+        }
+        if (out->outcome != CPH_OUT_OK) {
+            cph_copy_clipped(out->error_type, sizeof(out->error_type), f, strlen(f));
+        }
+    }
+    cJSON_Delete(root);
+}
+
+const cph_adapter_t cph_adapter_openai_compat = {"openai_compat", oai_build, oai_parse, oai_stream_event};

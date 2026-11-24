@@ -6,7 +6,7 @@
 
 static uint32_t fake_now(void *ctx)
 {
-    return ((fake_net_t *)ctx)->now;
+    return *((fake_net_t *)ctx)->nowp;
 }
 
 static void copy_str(char *dst, size_t cap, const char *src)
@@ -24,7 +24,7 @@ static cph_transport_err_t fake_post(void *ctx, const cph_http_request_t *req, c
     fake_net_t *f = (fake_net_t *)ctx;
     const fake_step_t *s;
     const fake_extra_t *x;
-    static const fake_extra_t none = {0, 0, 0};
+    static const fake_extra_t none = {0, 0, 0, 0, 0};
     size_t i, n;
     resp->http_status = 0;
     resp->body_len = 0;
@@ -34,6 +34,7 @@ static cph_transport_err_t fake_post(void *ctx, const cph_http_request_t *req, c
     if (f->calls < FAKE_MAX_CALLS) {
         f->timeouts[f->calls] = req->timeout_ms;
         f->body_lens[f->calls] = req->body_len;
+        f->stalls[f->calls] = req->stall_timeout_ms;
         copy_str(f->urls_by_call[f->calls], sizeof(f->urls_by_call[0]), req->url);
         f->urls_by_call_count = f->calls + 1;
     }
@@ -87,12 +88,12 @@ static cph_transport_err_t fake_post(void *ctx, const cph_http_request_t *req, c
     x = f->extras != NULL ? &f->extras[f->calls] : &none;
     s = &f->steps[f->calls++];
     if (s->elapsed_ms > req->timeout_ms) {
-        f->now += req->timeout_ms;
+        *f->nowp += req->timeout_ms;
         resp->elapsed_ms = req->timeout_ms;
         resp->err = CPH_TR_TIMEOUT;
         return resp->err;
     }
-    f->now += s->elapsed_ms;
+    *f->nowp += s->elapsed_ms;
     resp->elapsed_ms = s->elapsed_ms;
     resp->err = s->err;
     if (s->err != CPH_TR_OK) {
@@ -106,6 +107,17 @@ static cph_transport_err_t fake_post(void *ctx, const cph_http_request_t *req, c
             size_t c = x->chunk == 0 ? bl : 1 + (x->chunk * 7919u + k * 31u) % (2 * x->chunk);
             if (c > bl - off) {
                 c = bl - off;
+            }
+            if (x->stall_after_bytes != 0 && req->stall_timeout_ms != 0 && off + c > x->stall_after_bytes) {
+                c = x->stall_after_bytes - off;
+                if (c > 0 && !resp->on_chunk(resp->chunk_user, s->body + off, c)) {
+                    resp->err = CPH_TR_ABORTED;
+                    return resp->err;
+                }
+                *f->nowp += req->stall_timeout_ms;
+                resp->body_len = x->stall_after_bytes;
+                resp->err = CPH_TR_TIMEOUT;
+                return resp->err;
             }
             if (x->fail_after_bytes != 0 && off + c > x->fail_after_bytes) {
                 c = x->fail_after_bytes - off;
@@ -123,6 +135,7 @@ static cph_transport_err_t fake_post(void *ctx, const cph_http_request_t *req, c
             }
             f->chunks_delivered++;
             off += c;
+            *f->nowp += x->chunk_gap_ms;
             k++;
         }
         resp->body_len = bl;
@@ -147,6 +160,7 @@ void fake_init(fake_net_t *f, const fake_step_t *steps, size_t n)
     f->steps = steps;
     f->step_count = n;
     f->now = 1000;
+    f->nowp = &f->now;
 }
 
 cph_transport_t fake_transport(fake_net_t *f)

@@ -60,6 +60,8 @@ typedef struct {
     const char *auth_prefix;      /* default "Bearer " (written before the key, may be "") */
     cph_response_format_t response_format; /* default CPH_RF_JSON_OBJECT */
     const char *max_tokens_field; /* default "max_tokens"; e.g. "max_completion_tokens"; "" = not sent */
+    bool stream_include_usage;    /* streaming: "stream_options": {"include_usage": true}, default false
+                                     [НЕ ПРОВЕРЕНО per provider] */
 } cph_openai_opts_t;
 
 /* ---- Provider configuration ---- */
@@ -79,6 +81,9 @@ typedef struct {
                                     object (overriding built-in fields of the same name). NULL = none */
     cph_anthropic_opts_t anthropic;
     cph_openai_opts_t openai;
+    /* Streaming (SSE) for cph_harness_ask_stream; cph_harness_ask never streams. */
+    bool stream;              /* default true; false = buffered request even in ask_stream */
+    uint32_t stall_timeout_ms;/* abort a stream that delivers nothing for this long, default 3000 */
 } cph_provider_cfg_t;
 
 /* Defaults for everything; the caller sets name, base_url, model, api_key. */
@@ -105,6 +110,7 @@ typedef struct {
     size_t body_len;
     char *scratch; /* adapter scratch (e.g. concatenated system prompt) */
     size_t scratch_cap;
+    bool stream;   /* set by the harness before build_request: ask for an SSE response */
 } cph_request_t;
 
 /* Outcome of one attempt (classification policy is in cph_harness.h). */
@@ -139,6 +145,19 @@ typedef struct {
     char error_message[160]; /* provider error message, redacted against the key, may be "" */
 } cph_parse_result_t;
 
+/* What an adapter extracts from one SSE event of a streamed response. */
+typedef struct {
+    void (*on_text)(void *user, const char *text, size_t len); /* model text delta (the contract JSON) */
+    void *user;
+    bool done;          /* terminal event seen (message_stop / [DONE]) or a mid-stream error */
+    bool got_stop;      /* stop_reason / finish_reason seen */
+    cph_outcome_t outcome; /* from stop reason / error event: OK, TRUNCATED, REFUSED, PROTOCOL, HTTP_* */
+    cph_usage_t usage;
+    char error_type[48];
+    char error_message[160];
+    uint32_t events, pings, thinking_deltas, reasoning_deltas, ignored;
+} cph_stream_out_t;
+
 typedef struct cph_adapter {
     const char *id; /* "anthropic", "openai_compat" */
     /* Builds URL, headers and body into req. schema is the contract schema (cJSON *). */
@@ -147,6 +166,9 @@ typedef struct cph_adapter {
     /* Classifies an HTTP response (status != 0) and extracts the model text. Never fails hard. */
     void (*parse_response)(const cph_provider_cfg_t *cfg, int http_status, const char *body, size_t len,
                            cph_parse_result_t *out);
+    /* Streaming: one dispatched SSE event of a 2xx streamed response (event name may be ""). */
+    void (*stream_event)(const cph_provider_cfg_t *cfg, const char *event, const char *data, size_t len,
+                         cph_stream_out_t *out);
 } cph_adapter_t;
 
 extern const cph_adapter_t cph_adapter_anthropic;

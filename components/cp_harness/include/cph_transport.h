@@ -62,6 +62,9 @@ typedef struct {
     /* optional pull source for the body (see above); NULL = use body */
     size_t (*body_read)(void *user, char *buf, size_t cap);
     void *body_user;
+    /* optional: a streamed (on_chunk) response that delivers no byte for this long fails with
+     * CPH_TR_TIMEOUT even if timeout_ms is not reached yet (0 = no stall limit) */
+    uint32_t stall_timeout_ms;
 } cph_http_request_t;
 
 typedef struct {
