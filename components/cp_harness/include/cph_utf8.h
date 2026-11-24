@@ -7,6 +7,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -30,6 +31,19 @@ size_t cph_utf8_clip(const char *s, size_t len, size_t max_bytes, size_t max_cha
  * least half of the clipped length. Trailing spaces are removed from the result.
  */
 size_t cph_utf8_clip_pretty(const char *s, size_t len, size_t max_bytes, size_t max_chars);
+
+/* Decodes the code point at s[*pos] of a VALID UTF-8 string and advances *pos. */
+uint32_t cph_utf8_next(const char *s, size_t len, size_t *pos);
+
+/*
+ * Classification of code points in text that is spoken or shown to the model:
+ *   CPH_CP_KEEP  - normal character;
+ *   CPH_CP_SPACE - becomes a space: C0 controls, DEL, C1 controls (U+0080..U+009F), U+2028, U+2029;
+ *   CPH_CP_DROP  - removed: zero-width (U+200B..U+200D, U+2060, U+FEFF, U+00AD) and bidi controls
+ *                  (U+061C, U+200E, U+200F, U+202A..U+202E, U+2066..U+2069).
+ */
+typedef enum { CPH_CP_KEEP = 0, CPH_CP_SPACE = 1, CPH_CP_DROP = 2 } cph_cp_class_t;
+cph_cp_class_t cph_cp_class(uint32_t cp);
 
 #ifdef __cplusplus
 }

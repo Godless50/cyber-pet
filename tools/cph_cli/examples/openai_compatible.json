@@ -19,8 +19,9 @@
         "max_tokens_field": "max_completion_tokens"
       },
       "extra_headers": {
-        "_comment": "e.g. OpenRouter: \"HTTP-Referer\" / \"X-Title\"; Yandex: a folder id header if its docs require one"
-      }
+        "_comment": "e.g. OpenRouter: \"HTTP-Referer\" / \"X-Title\"; Yandex: a folder id header if its docs require one. Values are treated as secrets (redacted in dump-request) unless listed in public_headers"
+      },
+      "public_headers": []
     },
     {
       "name": "local",

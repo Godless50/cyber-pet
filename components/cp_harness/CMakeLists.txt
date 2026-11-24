@@ -17,6 +17,9 @@ if(ESP_PLATFORM)
              "src/cph_ws.c"
              "src/cph_stt_stream.c"
              "src/cph_dialog.c"
+             "src/cph_sse.c"
+             "src/cph_speech_stream.c"
+             "src/cph_http1.c"
         INCLUDE_DIRS "include"
         PRIV_INCLUDE_DIRS "src"
         PRIV_REQUIRES json cp_proto)

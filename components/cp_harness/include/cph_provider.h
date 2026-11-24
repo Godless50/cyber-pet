@@ -96,6 +96,7 @@ typedef struct {
     const char *dynamic_prompt; /* NUL-terminated */
     const cph_history_t *history;
     const char *user_text;      /* NUL-terminated, valid UTF-8 */
+    const char *people_block;   /* untrusted data block for the user turn (cph_build_people_block), NULL/"" = none */
 } cph_prompt_parts_t;
 
 typedef struct {
@@ -111,6 +112,9 @@ typedef struct {
     char *scratch; /* adapter scratch (e.g. concatenated system prompt) */
     size_t scratch_cap;
     bool stream;   /* set by the harness before build_request: ask for an SSE response */
+    const char *previous_text; /* TTS: text spoken just before this request (prosody continuity), or NULL */
+    char *scratch2;            /* adapter scratch for "people block + user text" (OpenAI-compatible) */
+    size_t scratch2_cap;
 } cph_request_t;
 
 /* Outcome of one attempt (classification policy is in cph_harness.h). */

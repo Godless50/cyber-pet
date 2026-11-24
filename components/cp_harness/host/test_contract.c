@@ -5,6 +5,8 @@
 #include "cph_contract.h"
 #include "cph_utf8.h"
 #include "heap_meter.h"
+#include "cph_speech_stream.h"
+#include "cph_utf8.h"
 #include "test_util.h"
 
 static const char k_spec_example[] =
@@ -604,6 +606,103 @@ static void test_oom_paths_do_not_leak(void)
     }
 }
 
+/* Review #9: actions gated by the robot state. Decision per gesture (cph_contract.c k_actions):
+ * steer_look turns only the steering servo (never drives) -> allowed while lifted; air_panic_wiggle is the
+ * only "in the air" gesture -> only while lifted; every other gesture drives the wheels -> never while
+ * lifted. motion_inhibited (drive battery cutoff / estop / S3 refuses) -> nothing at all. */
+static const char k_all_steps[] =
+    "{\"speech_ru\":\"Ой!\",\"mood\":\"surprised\",\"motion_plan\":["
+    "{\"action\":\"steer_look\",\"param\":-30,\"duration_ms\":400},"
+    "{\"action\":\"pet_wiggle\",\"param\":2,\"duration_ms\":600},"
+    "{\"action\":\"air_panic_wiggle\",\"param\":2,\"duration_ms\":800},"
+    "{\"action\":\"sly_creep\",\"param\":10,\"duration_ms\":800},"
+    "{\"action\":\"grumpy_shimmy\",\"param\":2,\"duration_ms\":600}]}";
+
+static void test_motion_gate(void)
+{
+    cph_contract_limits_t l = cph_contract_limits_default();
+    cph_motion_gate_t g;
+    cph_reply_t r;
+    unsigned i;
+    /* no gate: everything kept */
+    REQUIRE(cph_contract_parse_gated(k_all_steps, strlen(k_all_steps), &l, NULL, &r) == CPH_CONTRACT_OK);
+    CHECK_EQ(r.plan_len, 5);
+    CHECK_EQ(r.steps_gated, 0);
+    /* on the floor: air_panic_wiggle removed */
+    g.lifted = false;
+    g.motion_inhibited = false;
+    REQUIRE(cph_contract_parse_gated(k_all_steps, strlen(k_all_steps), &l, &g, &r) == CPH_CONTRACT_OK);
+    CHECK_EQ(r.plan_len, 4);
+    CHECK_EQ(r.steps_gated, 1);
+    for (i = 0; i < r.plan_len; i++) {
+        CHECK(r.plan[i].action != CPH_ACT_AIR_PANIC_WIGGLE);
+    }
+    CHECK((r.repairs & CPH_REPAIR_STEP_GATED) != 0);
+    /* lifted: only steer_look and air_panic_wiggle */
+    g.lifted = true;
+    REQUIRE(cph_contract_parse_gated(k_all_steps, strlen(k_all_steps), &l, &g, &r) == CPH_CONTRACT_OK);
+    REQUIRE(r.plan_len == 2);
+    CHECK_EQ(r.plan[0].action, CPH_ACT_STEER_LOOK);
+    CHECK_EQ(r.plan[1].action, CPH_ACT_AIR_PANIC_WIGGLE);
+    CHECK_EQ(r.steps_gated, 3);
+    CHECK(r.steps_dropped >= 3);
+    for (i = 0; i < CPH_ACT_COUNT; i++) {
+        const cph_action_info_t *a = cph_action_info((cph_action_t)i);
+        CHECK(!(a->drives_wheels && a->only_lifted));
+    }
+    CHECK(!cph_action_info(CPH_ACT_STEER_LOOK)->drives_wheels);
+    CHECK(cph_action_info(CPH_ACT_AIR_PANIC_WIGGLE)->only_lifted);
+    /* inhibited: nothing; the speech / mood are still executed */
+    g.lifted = false;
+    g.motion_inhibited = true;
+    REQUIRE(cph_contract_parse_gated(k_all_steps, strlen(k_all_steps), &l, &g, &r) == CPH_CONTRACT_OK);
+    CHECK_EQ(r.plan_len, 0);
+    CHECK_EQ(r.steps_gated, 5);
+    CHECK_STR(r.speech, "Ой!");
+    g.lifted = true;
+    REQUIRE(cph_contract_parse_gated(k_all_steps, strlen(k_all_steps), &l, &g, &r) == CPH_CONTRACT_OK);
+    CHECK_EQ(r.plan_len, 0);
+}
+
+/* Review #10h: invisible / direction-changing code points never reach TTS: C1 controls, U+2028/2029 ->
+ * space; zero-width (U+200B..200F, U+2060, U+FEFF), soft hyphen, bidi embeddings / overrides / isolates
+ * (U+202A..202E, U+2066..2069, U+061C) -> removed. The streaming segmenter applies the same rules. */
+static bool g_seg_cb(void *user, const char *text, size_t len)
+{
+    char *acc = (char *)user;
+    size_t n = strlen(acc);
+    memcpy(acc + n, text, len);
+    acc[n + len] = '\0';
+    return true;
+}
+
+static void test_speech_invisible_chars(void)
+{
+    static const char json[] =
+        "{\"speech_ru\":\"\\u202EПри\\u200Bвет\\u2028мир\\u0085и\\u00ADты\\u2066!\\u2069\\uFEFF\\u2029\"}";
+    static const char raw[] = "\xE2\x80\xAEПри\xE2\x80\x8Bвет\xE2\x80\xA8мир\xC2\x85и\xC2\xADты\xE2\x81\xA6!"
+                              "\xE2\x81\xA9\xEF\xBB\xBF\xE2\x80\xA9";
+    cph_contract_limits_t l = cph_contract_limits_default();
+    cph_reply_t r;
+    static cph_segmenter_t g;
+    static char acc[1024];
+    cph_segmenter_cfg_t sc = cph_segmenter_defaults();
+    size_t i;
+    REQUIRE(cph_contract_parse(json, strlen(json), &l, &r) == CPH_CONTRACT_OK);
+    CHECK_STR(r.speech, "Привет мир иты!");
+    /* the streaming path, byte by byte, yields exactly the validated text */
+    acc[0] = '\0';
+    cph_segmenter_init(&g, &sc, &l, g_seg_cb, acc);
+    for (i = 0; i < strlen(raw); i++) {
+        cph_segmenter_feed(&g, raw + i, 1);
+    }
+    cph_segmenter_finish(&g);
+    CHECK_STR(acc, r.speech);
+    CHECK_EQ(cph_cp_class(0x202E), CPH_CP_DROP);
+    CHECK_EQ(cph_cp_class(0x0085), CPH_CP_SPACE);
+    CHECK_EQ(cph_cp_class(0x0436), CPH_CP_KEEP);
+}
+
 int main(void)
 {
     heap_meter_install();
@@ -621,6 +720,8 @@ int main(void)
     RUN(test_schema_matches_validator);
     RUN(test_describe_mentions_tables);
     RUN(test_reply_roundtrip);
+    RUN(test_motion_gate);
+    RUN(test_speech_invisible_chars);
     RUN(test_oom_paths_do_not_leak);
     CHECK_EQ(heap_meter_live_blocks(), 0);
     return test_summary("test_contract");

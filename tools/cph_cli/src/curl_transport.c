@@ -16,6 +16,78 @@
 #include <time.h>
 #include <unistd.h>
 
+/*
+ * Calls in flight (the streaming turn nests a TTS call inside the LLM call's on_chunk, so up to
+ * CT_MAX_ACTIVE at once). On SIGINT / SIGTERM the handler kills the curl children, removes their temp
+ * files and directories (the body file holds the user's text / audio) and re-raises the signal with the
+ * default action. Only async-signal-safe calls (kill, unlink, rmdir, signal, raise) are used.
+ */
+#define CT_MAX_ACTIVE 4
+typedef struct {
+    volatile sig_atomic_t used;
+    volatile pid_t pid;
+    char dir[512], body[600], err[600];
+} active_call_t;
+static active_call_t g_active[CT_MAX_ACTIVE];
+static int g_handlers_installed;
+
+static void on_fatal_signal(int sig)
+{
+    int i;
+    for (i = 0; i < CT_MAX_ACTIVE; i++) {
+        if (g_active[i].used) {
+            if (g_active[i].pid > 0) {
+                kill(g_active[i].pid, SIGKILL);
+            }
+            unlink(g_active[i].body);
+            unlink(g_active[i].err);
+            rmdir(g_active[i].dir);
+        }
+    }
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+static void install_handlers(void)
+{
+    struct sigaction sa;
+    if (g_handlers_installed) {
+        return;
+    }
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_fatal_signal;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGHUP, &sa, NULL);
+    g_handlers_installed = 1;
+}
+
+/* Registers a call; the paths are filled before the slot is marked used. NULL if all slots are busy. */
+static active_call_t *active_begin(const char *dir, const char *body, const char *err)
+{
+    int i;
+    for (i = 0; i < CT_MAX_ACTIVE; i++) {
+        if (!g_active[i].used) {
+            g_active[i].pid = 0;
+            snprintf(g_active[i].dir, sizeof(g_active[i].dir), "%s", dir);
+            snprintf(g_active[i].body, sizeof(g_active[i].body), "%s", body);
+            snprintf(g_active[i].err, sizeof(g_active[i].err), "%s", err);
+            g_active[i].used = 1;
+            return &g_active[i];
+        }
+    }
+    return NULL;
+}
+
+static void active_end(active_call_t *a)
+{
+    if (a != NULL) {
+        a->used = 0;
+        a->pid = 0;
+    }
+}
+
 void curl_transport_init(curl_transport_t *t)
 {
     memset(t, 0, sizeof(*t));
@@ -24,6 +96,7 @@ void curl_transport_init(curl_transport_t *t)
     if (t->tmp_dir == NULL || t->tmp_dir[0] == '\0') {
         t->tmp_dir = "/tmp";
     }
+    install_handlers();
 }
 
 static uint32_t mono_now(void *ctx)
@@ -273,7 +346,10 @@ static cph_transport_err_t curl_post(void *ctx, const cph_http_request_t *req, c
     uint32_t t0 = mono_now(NULL);
     uint32_t hard_ms = req->timeout_ms + 2000u;
     char maxtime[32];
-    static outparse_t op; /* single-threaded CLI */
+    uint32_t last_data;
+    active_call_t *act = NULL;
+    /* per call (not static): the streaming turn runs a TTS call inside the LLM call's on_chunk */
+    outparse_t *opp = (outparse_t *)calloc(1, sizeof(outparse_t));
 
     memset(&cfg, 0, sizeof(cfg));
     resp->http_status = 0;
@@ -282,16 +358,27 @@ static cph_transport_err_t curl_post(void *ctx, const cph_http_request_t *req, c
     resp->retry_after_ms = 0;
     resp->body[0] = '\0';
     t->last_error[0] = '\0';
-    memset(&op, 0, sizeof(op));
-    op.resp = resp;
+    if (opp == NULL) {
+        resp->err = CPH_TR_NO_MEM;
+        return resp->err;
+    }
+    opp->resp = resp;
 
     if (snprintf(dir, sizeof(dir), "%s/cph_cli.XXXXXX", t->tmp_dir) >= (int)sizeof(dir) || mkdtemp(dir) == NULL) {
         resp->err = CPH_TR_IO;
         snprintf(t->last_error, sizeof(t->last_error), "mkdtemp failed: %s", strerror(errno));
+        free(opp);
         return resp->err;
     }
     snprintf(body_path, sizeof(body_path), "%s/body", dir);
     snprintf(err_path, sizeof(err_path), "%s/err", dir);
+    act = active_begin(dir, body_path, err_path);
+    if (act == NULL) {
+        resp->err = CPH_TR_NO_MEM; /* more nested calls than CT_MAX_ACTIVE */
+        rmdir(dir);
+        free(opp);
+        return resp->err;
+    }
     fd = open(body_path, O_WRONLY | O_CREAT | O_EXCL, 0600);
     if (fd < 0) {
         resp->err = CPH_TR_IO;
@@ -369,6 +456,9 @@ static cph_transport_err_t curl_post(void *ctx, const cph_http_request_t *req, c
         resp->err = CPH_TR_IO;
         goto cleanup;
     }
+    if (pid > 0) {
+        act->pid = pid;
+    }
     if (pid == 0) {
         int efd = open(err_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
         dup2(in_pipe[0], STDIN_FILENO);
@@ -403,19 +493,33 @@ static cph_transport_err_t curl_post(void *ctx, const cph_http_request_t *req, c
     in_pipe[1] = -1;
     cb_free(&cfg);
 
+    last_data = mono_now(NULL);
     for (;;) {
         struct pollfd pfd;
-        uint32_t el = mono_now(NULL) - t0;
+        uint32_t now = mono_now(NULL), el = now - t0, wait;
         int pr;
         if (el >= hard_ms) {
             kill(pid, SIGKILL);
             killed = 1;
             break;
         }
+        wait = hard_ms - el;
+        if (req->stall_timeout_ms != 0) {
+            /* stall: no byte from curl for this long (streamed responses) */
+            uint32_t idle = now - last_data;
+            if (idle >= req->stall_timeout_ms) {
+                kill(pid, SIGKILL);
+                killed = 1;
+                break;
+            }
+            if (req->stall_timeout_ms - idle < wait) {
+                wait = req->stall_timeout_ms - idle;
+            }
+        }
         pfd.fd = out_pipe[0];
         pfd.events = POLLIN;
         pfd.revents = 0;
-        pr = poll(&pfd, 1, (int)(hard_ms - el));
+        pr = poll(&pfd, 1, (int)wait);
         if (pr < 0 && errno == EINTR) {
             continue;
         }
@@ -428,8 +532,9 @@ static cph_transport_err_t curl_post(void *ctx, const cph_http_request_t *req, c
             if (n <= 0) {
                 break;
             }
-            out_feed(&op, tmp, (size_t)n);
-            if (op.aborted) {
+            last_data = mono_now(NULL);
+            out_feed(opp, tmp, (size_t)n);
+            if (opp->aborted) {
                 kill(pid, SIGKILL);
                 break;
             }
@@ -438,7 +543,8 @@ static cph_transport_err_t curl_post(void *ctx, const cph_http_request_t *req, c
     while (waitpid(pid, &wstatus, 0) < 0 && errno == EINTR) {
     }
     resp->elapsed_ms = mono_now(NULL) - t0;
-    if (op.aborted) {
+    act->pid = 0;
+    if (opp->aborted) {
         resp->err = CPH_TR_ABORTED;
     } else if (killed) {
         resp->err = CPH_TR_TIMEOUT;
@@ -450,9 +556,9 @@ static cph_transport_err_t curl_post(void *ctx, const cph_http_request_t *req, c
     } else {
         resp->err = map_exit(WEXITSTATUS(wstatus));
     }
-    if (resp->err == CPH_TR_OK && !op.in_body && op.hlen > 0) {
+    if (resp->err == CPH_TR_OK && !opp->in_body && opp->hlen > 0) {
         /* headers without the blank line (should not happen): parse what we have */
-        parse_header_block(&op, op.hlen);
+        parse_header_block(opp, opp->hlen);
     }
     if (resp->err != CPH_TR_OK && t->last_error[0] == '\0') {
         read_small_file(err_path, t->last_error, sizeof(t->last_error));
@@ -475,6 +581,8 @@ cleanup:
     unlink(body_path);
     unlink(err_path);
     rmdir(dir);
+    active_end(act);
+    free(opp);
     return resp->err;
 }
 

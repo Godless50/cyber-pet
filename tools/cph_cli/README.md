@@ -43,6 +43,12 @@ export ELEVENLABS_API_KEY=...    # ElevenLabs (TTS)
 внутри TLS. Буферы с ключом затираются после использования, в сообщениях об ошибках провайдера фрагменты
 ключа маскируются звёздочками. `dump-request` печатает ключ как `<redacted>`.
 
+Дополнительные заголовки провайдера (`extra_headers`) тоже считаются секретными (шлюзы часто кладут туда
+токены) и печатаются как `<redacted>`, пока их имя не перечислено в `"public_headers": ["x-trace"]`.
+При Ctrl+C / SIGTERM / SIGHUP процессы curl убиваются, а временные каталоги всех запросов в полёте
+удаляются до выхода. Живой WebSocket без TLS (`"tls": false`) с ключом запрещён, если в `stt_live` нет
+`"allow_insecure": true` (только для локального макета).
+
 ## Конфигурации-примеры (`tools/cph_cli/examples/`)
 
 | Файл | Что внутри |
@@ -59,15 +65,22 @@ export ELEVENLABS_API_KEY=...    # ElevenLabs (TTS)
 ## Команды
 
 ```
-cph_cli -c CONFIG ask "Привет! Как тебя зовут?"
-cph_cli -c CONFIG bench --n 100 --prompts tools/cph_cli/examples/prompts.txt
-cph_cli -c CONFIG dump-request ["текст"]
+cph_cli -c CONFIG ask "Привет! Как тебя зовут?" [--stream]
+cph_cli -c CONFIG bench --n 100 --prompts tools/cph_cli/examples/prompts.txt [--stream]
+cph_cli -c CONFIG dump-request ["текст"] [--stream]
 cph_cli -c CONFIG stt запись.wav
 cph_cli -c CONFIG stt-live запись.wav [--fast]
 cph_cli -c CONFIG tts "Привет, я Кибер!" --out ответ.wav
-cph_cli -c CONFIG turn запись.wav --out ответ.wav [--live] [--fast]
-cph_cli -c CONFIG bench-turn --n 20 --audio запись.wav [--live] [--fast]
+cph_cli -c CONFIG turn запись.wav --out ответ.wav [--live] [--fast] [--stream]
+cph_cli -c CONFIG bench-turn --n 20 --audio запись.wav [--live] [--fast] [--stream]
 ```
+
+`--stream` — ответ LLM идёт потоком (SSE): `ask` печатает каждое предложение речи с отметкой времени по мере
+прихода, затем проверенный ответ, время до первого токена (TTFT) и до первого предложения; `turn` озвучивает
+каждое предложение (TTS через второй curl-транспорт), пока LLM ещё пишет ответ; `bench` / `bench-turn`
+добавляют статистику TTFT и первого предложения, число `partial` и несовпадений речи; `dump-request --stream`
+печатает тела запросов с `"stream": true`. В конфигурации провайдера: `"stream": false` выключает стриминг,
+`"stall_timeout_ms"` — сколько ждать следующий байт потока (по умолчанию 3000).
 
 - `ask` — один запрос к цепочке LLM: проверенный ответ (настроение, цвет глаз, звук, речь, движения) и
   задержка каждой попытки, токены, исправления контракта.
@@ -105,7 +118,11 @@ cph_cli -c CONFIG bench-turn --n 20 --audio запись.wav [--live] [--fast]
 - точные тела и заголовки запросов (`dump-request`), что ключ только в заголовке авторизации;
 - все команды против локальных макетов: распознавание с переходом nova-3 → nova-2 после 503, потоковый
   синтез (первый байт приходит раньше конца), живая сессия с interim/final и финализацией, переход live →
-  REST при недоступном WebSocket, `bench-turn`.
+  REST при недоступном WebSocket, `bench-turn`;
+- потоковые `ask/turn/bench/bench-turn --stream` против локального макета SSE (формат Anthropic и
+  OpenAI-совместимый): сегменты приходят по мере генерации, запросы TTS уходят до конца потока LLM,
+  ошибка посреди потока после первого сегмента даёт `PARTIAL` без перехода на резервного провайдера,
+  stall-таймаут срабатывает.
 
 Взято из официальных SDK (deepgram-sdk 7.19.0, elevenlabs 2.79.0) и справочника OpenAI / skill `claude-api`,
 но **не подтверждено живым вызовом**: формы запросов и ответов всех провайдеров.

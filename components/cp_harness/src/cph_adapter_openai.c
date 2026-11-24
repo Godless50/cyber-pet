@@ -87,7 +87,20 @@ static cph_status_t oai_build(const cph_provider_cfg_t *cfg, const cph_prompt_pa
         ok = cph_history_get(parts->history, i, &u, &ul, &a, &al) && add_message(msgs, "user", u) &&
              add_message(msgs, "assistant", a);
     }
-    ok = ok && add_message(msgs, "user", parts->user_text);
+    if (ok && parts->people_block != NULL && parts->people_block[0] != '\0') {
+        cph_sbuf_t ub;
+        cph_sbuf_init(&ub, req->scratch2, req->scratch2_cap);
+        cph_sbuf_put(&ub, parts->people_block);
+        cph_sbuf_put(&ub, "\n\n");
+        cph_sbuf_put(&ub, parts->user_text);
+        if (cph_sbuf_finish(&ub) == 0) {
+            cJSON_Delete(root);
+            return CPH_ERR_NO_SPACE;
+        }
+        ok = add_message(msgs, "user", req->scratch2);
+    } else {
+        ok = ok && add_message(msgs, "user", parts->user_text);
+    }
     if (ok && o->max_tokens_field[0] != '\0') {
         ok = cJSON_AddNumberToObject(root, o->max_tokens_field, (double)cfg->max_tokens) != NULL;
     }

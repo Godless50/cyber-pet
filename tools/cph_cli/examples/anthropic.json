@@ -14,6 +14,9 @@
       "timeout_ms": 4500,
       "max_attempts": 2,
       "max_tokens": 2048,
+      "_stream": "SSE streaming is on by default (cph_cli --stream uses it); \"stream\": false turns it off",
+      "stream": true,
+      "stall_timeout_ms": 3000,
       "anthropic": {
         "api_version": "2026-10-21",
         "effort": "low",

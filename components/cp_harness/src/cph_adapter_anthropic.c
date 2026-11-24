@@ -130,7 +130,21 @@ static cph_status_t anth_build(const cph_provider_cfg_t *cfg, const cph_prompt_p
     ok = sys != NULL && add_text_block(sys, parts->static_prompt, o->cache) &&
          add_text_block(sys, parts->dynamic_prompt, CPH_CACHE_OFF);
     msgs = ok ? cJSON_AddArrayToObject(root, "messages") : NULL;
-    ok = msgs != NULL && add_history(msgs, parts->history) && add_message(msgs, "user", parts->user_text);
+    ok = msgs != NULL && add_history(msgs, parts->history);
+    if (ok && parts->people_block != NULL && parts->people_block[0] != '\0') {
+        /* untrusted data block and the user's words as two text blocks of the user turn, never in system */
+        cJSON *m = cJSON_CreateObject(), *content;
+        ok = m != NULL && cJSON_AddItemToArray(msgs, m);
+        if (!ok) {
+            cJSON_Delete(m);
+        }
+        ok = ok && cJSON_AddItemToObjectCS(m, "role", cJSON_CreateStringReference("user"));
+        content = ok ? cJSON_AddArrayToObject(m, "content") : NULL;
+        ok = content != NULL && add_text_block(content, parts->people_block, CPH_CACHE_OFF) &&
+             add_text_block(content, parts->user_text, CPH_CACHE_OFF);
+    } else {
+        ok = ok && add_message(msgs, "user", parts->user_text);
+    }
     if (ok && ((o->effort != NULL && o->effort[0] != '\0') || o->structured_output)) {
         oc = cJSON_AddObjectToObject(root, "output_config");
         ok = oc != NULL;

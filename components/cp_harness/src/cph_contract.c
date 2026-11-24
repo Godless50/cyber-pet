@@ -41,18 +41,18 @@ static const cph_sfx_info_t k_sfx[CPH_SFX_COUNT] = {
 
 static const cph_action_info_t k_actions[CPH_ACT_COUNT] = {
     {"steer_look", CP_GESTURE_STEER_LOOK, -100, 100, 0, 200, 1500, 400,
-     "повернуть передние колёса к собеседнику; param — куда, -100 (влево) .. 100 (вправо)"},
-    {"pet_wiggle", CP_GESTURE_PET_WIGGLE, 1, 4, 2, 300, 1500, 600, "радостное виляние; param — число покачиваний 1..4"},
+     "повернуть передние колёса к собеседнику; param — куда, -100 (влево) .. 100 (вправо)", false, false},
+    {"pet_wiggle", CP_GESTURE_PET_WIGGLE, 1, 4, 2, 300, 1500, 600, "радостное виляние; param — число покачиваний 1..4", true, false},
     {"suspension_nod", CP_GESTURE_SUSPENSION_NOD, 1, 3, 1, 200, 900, 300,
-     "кивок подвеской (короткий толчок вперёд и торможение); param — число кивков 1..3"},
+     "кивок подвеской (короткий толчок вперёд и торможение); param — число кивков 1..3", true, false},
     {"sly_creep", CP_GESTURE_SLY_CREEP, 5, 30, 15, 500, 2000, 1500,
-     "хитрое медленное подкрадывание вперёд; param — скорость 5..30 (проценты от лимита)"},
+     "хитрое медленное подкрадывание вперёд; param — скорость 5..30 (проценты от лимита)", true, false},
     {"startled_back", CP_GESTURE_STARTLED_BACK, 10, 40, 25, 200, 600, 300,
-     "испуганный отскок назад; param — сила 10..40 (проценты от лимита)"},
+     "испуганный отскок назад; param — сила 10..40 (проценты от лимита)", true, false},
     {"air_panic_wiggle", CP_GESTURE_AIR_PANIC_WIGGLE, 1, 5, 3, 300, 2000, 1000,
-     "паника в воздухе, только когда тебя подняли; param — интенсивность 1..5"},
+     "паника в воздухе, только когда тебя подняли; param — интенсивность 1..5", false, true},
     {"grumpy_shimmy", CP_GESTURE_GRUMPY_SHIMMY, 1, 4, 2, 300, 1500, 800,
-     "недовольное ёрзание на месте; param — число ёрзаний 1..4"},
+     "недовольное ёрзание на месте; param — число ёрзаний 1..4", true, false},
 };
 
 const cph_mood_info_t *cph_mood_info(cph_mood_t m)
@@ -144,7 +144,9 @@ void cph_reply_reset(cph_reply_t *out)
 
 /* ---- validator ---- */
 
-static const char *const k_known_keys[] = {"mood", "eye_color_hex", "local_sfx", "speech_ru", "motion_plan",
+/* Schema / prompt order: speech_ru FIRST (so that streaming can start speaking early - generation order
+ * following schema order is [НЕ ПРОВЕРЕНО], measure with cph_cli ask --stream), thought last. */
+static const char *const k_known_keys[] = {"speech_ru", "mood", "eye_color_hex", "local_sfx", "motion_plan",
                                            "thought"};
 #define KNOWN_KEY_COUNT (sizeof(k_known_keys) / sizeof(k_known_keys[0]))
 
@@ -267,7 +269,22 @@ static bool absent(const cJSON *it)
     return it == NULL || cJSON_IsNull(it);
 }
 
-static void parse_plan(const cJSON *plan, const cph_contract_limits_t *lim, cph_reply_t *out)
+static bool gated_out(const cph_action_info_t *ai, const cph_motion_gate_t *g)
+{
+    if (g == NULL) {
+        return false; /* cph_contract_parse: no robot state known, no gating */
+    }
+    if (g->motion_inhibited) {
+        return true;
+    }
+    if (g->lifted) {
+        return ai->drives_wheels;
+    }
+    return ai->only_lifted;
+}
+
+static void parse_plan(const cJSON *plan, const cph_contract_limits_t *lim, const cph_motion_gate_t *gate,
+                       cph_reply_t *out)
 {
     const cJSON *step;
     uint32_t total_ms = 0;
@@ -299,6 +316,12 @@ static void parse_plan(const cJSON *plan, const cph_contract_limits_t *lim, cph_
             out->repairs |= CPH_REPAIR_ENUM_CASE;
         }
         ai = &k_actions[idx];
+        if (gated_out(ai, gate)) {
+            out->steps_dropped++;
+            out->steps_gated++;
+            out->repairs |= CPH_REPAIR_STEP_GATED;
+            continue;
+        }
         if (absent(jparam)) {
             param = ai->param_default;
             out->repairs |= CPH_REPAIR_DEFAULTED;
@@ -350,14 +373,38 @@ static cph_contract_result_t parse_speech(const cJSON *js, const cph_contract_li
     if (cut < len) {
         out->repairs |= CPH_REPAIR_SPEECH_CLIPPED;
     }
-    memcpy(out->speech, s, cut);
-    out->speech[cut] = '\0';
-    for (i = 0; i < cut; i++) {
-        unsigned char c = (unsigned char)out->speech[i];
-        if (c < 0x20u || c == 0x7Fu) {
-            out->speech[i] = ' ';
-            out->repairs |= CPH_REPAIR_SPEECH_CONTROL;
+    /* clean: control / C1 / line separators -> space, zero-width and bidi controls removed (the streaming
+     * segmenter applies exactly the same rules), then trim spaces at both ends */
+    {
+        size_t pos = 0, o = 0;
+        while (pos < cut) {
+            size_t st = pos;
+            uint32_t cp = cph_utf8_next(s, cut, &pos);
+            cph_cp_class_t k = cph_cp_class(cp);
+            if (k == CPH_CP_DROP) {
+                out->repairs |= CPH_REPAIR_SPEECH_CONTROL;
+                continue;
+            }
+            if (k == CPH_CP_SPACE) {
+                if (cp != ' ') {
+                    out->repairs |= CPH_REPAIR_SPEECH_CONTROL;
+                }
+                out->speech[o++] = ' ';
+                continue;
+            }
+            memcpy(out->speech + o, s + st, pos - st);
+            o += pos - st;
         }
+        while (o > 0 && out->speech[o - 1] == ' ') {
+            o--;
+        }
+        i = 0;
+        while (i < o && out->speech[i] == ' ') {
+            i++;
+        }
+        memmove(out->speech, out->speech + i, o - i);
+        cut = o - i;
+        out->speech[cut] = '\0';
     }
     (void)cph_utf8_valid(out->speech, cut, &chars);
     out->speech_len = (uint16_t)cut;
@@ -365,7 +412,8 @@ static cph_contract_result_t parse_speech(const cJSON *js, const cph_contract_li
     return CPH_CONTRACT_OK;
 }
 
-static cph_contract_result_t parse_root(const cJSON *root, const cph_contract_limits_t *lim, cph_reply_t *out)
+static cph_contract_result_t parse_root(const cJSON *root, const cph_contract_limits_t *lim,
+                                        const cph_motion_gate_t *gate, cph_reply_t *out)
 {
     const cJSON *child;
     const cJSON *jmood = NULL, *jcolor = NULL, *jsfx = NULL, *jspeech = NULL, *jplan = NULL, *jthought = NULL;
@@ -374,10 +422,10 @@ static cph_contract_result_t parse_root(const cJSON *root, const cph_contract_li
     bool folded;
     size_t k;
 
-    slots[0] = &jmood;
-    slots[1] = &jcolor;
-    slots[2] = &jsfx;
-    slots[3] = &jspeech;
+    slots[0] = &jspeech;
+    slots[1] = &jmood;
+    slots[2] = &jcolor;
+    slots[3] = &jsfx;
     slots[4] = &jplan;
     slots[5] = &jthought;
     cJSON_ArrayForEach(child, root)
@@ -456,7 +504,7 @@ static cph_contract_result_t parse_root(const cJSON *root, const cph_contract_li
     if (absent(jplan)) {
         out->repairs |= CPH_REPAIR_DEFAULTED;
     } else {
-        parse_plan(jplan, lim, out);
+        parse_plan(jplan, lim, gate, out);
     }
 
     if (absent(jthought)) {
@@ -487,6 +535,12 @@ static cph_contract_result_t parse_root(const cJSON *root, const cph_contract_li
 cph_contract_result_t cph_contract_parse(const char *text, size_t len, const cph_contract_limits_t *limits,
                                          cph_reply_t *out)
 {
+    return cph_contract_parse_gated(text, len, limits, NULL, out);
+}
+
+cph_contract_result_t cph_contract_parse_gated(const char *text, size_t len, const cph_contract_limits_t *limits,
+                                               const cph_motion_gate_t *gate, cph_reply_t *out)
+{
     cph_contract_limits_t lim;
     bool wrapped = false, too_complex = false;
     cJSON *root;
@@ -506,7 +560,7 @@ cph_contract_result_t cph_contract_parse(const char *text, size_t len, const cph
     if (wrapped) {
         out->repairs |= CPH_REPAIR_EXTRACTED;
     }
-    r = parse_root(root, &lim, out);
+    r = parse_root(root, &lim, gate, out);
     cJSON_Delete(root);
     if (r != CPH_CONTRACT_OK) {
         cph_reply_reset(out);
@@ -602,10 +656,10 @@ void *cph_contract_schema_create(void)
         cJSON_Delete(props);
         props = NULL;
     }
+    ok = ok && add_cs(props, "speech_ru", type_schema("string"));
     ok = ok && add_cs(props, "mood", enum_string_schema(mood_name_u, (unsigned)CPH_MOOD_COUNT));
     ok = ok && add_cs(props, "eye_color_hex", type_schema("string"));
     ok = ok && add_cs(props, "local_sfx", enum_string_schema(sfx_name_u, (unsigned)CPH_SFX_COUNT));
-    ok = ok && add_cs(props, "speech_ru", type_schema("string"));
     if (ok) {
         plan = type_schema("array");
         step = type_schema("object");
@@ -652,6 +706,9 @@ size_t cph_contract_describe(char *buf, size_t cap, const cph_contract_limits_t 
     cph_sbuf_init(&b, buf, cap);
     cph_sbuf_put(&b, "ФОРМАТ ОТВЕТА. Отвечай только одним JSON-объектом, без markdown и без текста до или после "
                      "него. Все поля обязательны:\n");
+    cph_sbuf_put(&b, "- speech_ru (первым полем): что ты скажешь вслух, по-русски, живой разговорной речью, не длиннее ");
+    cph_sbuf_put_uint(&b, lim.speech_max_chars);
+    cph_sbuf_put(&b, " символов. Без эмодзи, без разметки, без списков, цифры словами там, где так говорят.\n");
     cph_sbuf_put(&b, "- mood: настроение, управляет глазами. Одно из: ");
     for (i = 0; i < (unsigned)CPH_MOOD_COUNT; i++) {
         cph_sbuf_put(&b, i ? ", " : "");
@@ -669,9 +726,7 @@ size_t cph_contract_describe(char *buf, size_t cap, const cph_contract_limits_t 
         cph_sbuf_put(&b, k_sfx[i].hint_ru);
         cph_sbuf_put(&b, ")");
     }
-    cph_sbuf_put(&b, ".\n- speech_ru: что ты скажешь вслух, по-русски, живой разговорной речью, не длиннее ");
-    cph_sbuf_put_uint(&b, lim.speech_max_chars);
-    cph_sbuf_put(&b, " символов. Без эмодзи, без разметки, без списков, цифры словами там, где так говорят.\n");
+    cph_sbuf_put(&b, ".\n");
     cph_sbuf_put(&b, "- motion_plan: массив из 0..");
     cph_sbuf_put_uint(&b, CPH_PLAN_MAX_STEPS);
     cph_sbuf_put(&b, " шагов {\"action\", \"param\", \"duration_ms\"}, выполняются по порядку, всего не дольше ");
@@ -705,10 +760,10 @@ size_t cph_reply_to_json(const cph_reply_t *r, char *buf, size_t cap)
     size_t i, n = 0;
     (void)snprintf(color, sizeof(color), "#%02X%02X%02X", (unsigned)r->eye_r, (unsigned)r->eye_g,
                    (unsigned)r->eye_b);
+    ok = ok && add_cs(root, "speech_ru", cJSON_CreateStringReference(r->speech));
     ok = ok && add_cs(root, "mood", cJSON_CreateStringReference(cph_mood_name(r->mood)));
     ok = ok && add_cs(root, "eye_color_hex", cJSON_CreateString(color));
     ok = ok && add_cs(root, "local_sfx", cJSON_CreateStringReference(cph_sfx_name(r->sfx)));
-    ok = ok && add_cs(root, "speech_ru", cJSON_CreateStringReference(r->speech));
     for (i = 0; ok && i < r->plan_len && i < CPH_PLAN_MAX_STEPS; i++) {
         cJSON *s = cJSON_CreateObject();
         ok = s != NULL;

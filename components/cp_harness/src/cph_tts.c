@@ -47,6 +47,7 @@ void cph_tts_cfg_defaults(cph_tts_cfg_t *cfg)
     cfg->timeout_ms = 15000;
     cfg->max_attempts = 1;
     cfg->max_text_bytes = 1000;
+    cfg->send_previous_text = true;
 }
 
 const cph_tts_adapter_t *cph_tts_adapter_find(const char *id)
@@ -127,6 +128,9 @@ static cph_status_t el_build(const cph_tts_cfg_t *cfg, size_t model_index, const
     if (ok && cfg->language_code[0] != '\0' &&
         (cfg->language_code_skip == NULL || cfg->language_code_skip[0] == '\0' || strstr(model, cfg->language_code_skip) == NULL)) {
         ok = cJSON_AddItemToObjectCS(root, "language_code", cJSON_CreateStringReference(cfg->language_code));
+    }
+    if (ok && cfg->send_previous_text && req->previous_text != NULL && req->previous_text[0] != '\0') {
+        ok = cJSON_AddItemToObjectCS(root, "previous_text", cJSON_CreateStringReference(req->previous_text));
     }
     if (ok && (cfg->stability_pct >= 0 || cfg->similarity_pct >= 0 || cfg->style_pct >= 0 || cfg->speed_pct >= 0 ||
                cfg->use_speaker_boost >= 0)) {
@@ -229,7 +233,8 @@ cph_status_t cph_tts_init(cph_tts_t *t, const cph_tts_adapter_t *adapter, const 
         !printable(cfg->api_key, 400, false) || !printable(cfg->auth_header, 64, false) || cfg->auth_header[0] == '\0' ||
         strchr(cfg->auth_header, ':') != NULL || !printable(cfg->voice_id, 64, false) || cfg->voice_id[0] == '\0' ||
         cfg->model_count == 0 || cfg->model_count > CPH_SPEECH_MAX_MODELS || !printable(cfg->output_format, 32, false) ||
-        cfg->output_format[0] == '\0' || cph_pcm_frame_bytes(cfg->format) == 0 || cfg->language_code == NULL ||
+        cfg->output_format[0] == '\0' || cph_pcm_frame_bytes(cfg->format) == 0 ||
+        cph_pcm_frame_bytes(cfg->format) > sizeof(t->carry) || cfg->language_code == NULL ||
         !printable(cfg->language_code, 16, false) || cfg->extra_query == NULL || !printable(cfg->extra_query, 200, false) ||
         strchr(cfg->extra_query, '#') != NULL || !pct_ok(cfg->stability_pct, 100) || !pct_ok(cfg->similarity_pct, 100) ||
         !pct_ok(cfg->style_pct, 100) || !pct_ok(cfg->speed_pct, 400) || cfg->use_speaker_boost < -1 ||
@@ -473,4 +478,20 @@ cph_status_t cph_tts_speak(cph_tts_t *t, const char *text, size_t len, const cph
     }
     out->total_ms = t->clock.now_ms(t->clock.ctx) - t->t_start;
     return CPH_OK;
+}
+
+cph_status_t cph_tts_speak_ctx(cph_tts_t *t, const char *text, size_t len, const char *previous_text,
+                               const cph_audio_sink_t *sink, cph_tts_result_t *out)
+{
+    cph_status_t st;
+    if (t == NULL) {
+        return CPH_ERR_ARG;
+    }
+    if (previous_text != NULL && !cph_utf8_valid(previous_text, strlen(previous_text), NULL)) {
+        previous_text = NULL;
+    }
+    t->req.previous_text = previous_text;
+    st = cph_tts_speak(t, text, len, sink, out);
+    t->req.previous_text = NULL;
+    return st;
 }

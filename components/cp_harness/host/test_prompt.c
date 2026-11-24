@@ -37,7 +37,12 @@ static void test_dynamic_unknown_speaker_child_safe(void)
     CHECK(strstr(g_d, "speaker_maturity: 0.00") != NULL);
     CHECK(strstr(g_d, "время: неизвестно") != NULL);
     CHECK(strstr(g_d, "заряд батареи: неизвестно") != NULL);
-    CHECK(strstr(g_d, "ничего") != NULL);
+    {
+        char pb[CPH_PEOPLE_BLOCK_MAX_BYTES];
+        size_t dropped = 9;
+        CHECK_EQ(cph_build_people_block(pb, sizeof(pb), &c, &dropped), 0); /* nothing known: no block */
+        CHECK_EQ(dropped, 0);
+    }
     /* NULL context = defaults */
     CHECK(cph_build_dynamic_prompt(g_d, sizeof(g_d), NULL) > 0);
     CHECK(strstr(g_d, "speaker_maturity: 0.00") != NULL);
@@ -47,6 +52,8 @@ static void test_dynamic_known_speaker(void)
 {
     static const char *facts[] = {"любит динозавров", "строка\nс переводом\tи табом", "\xFF\xFE плохие байты",
                                   "4", "5", "6", "7", "8", "девятый факт не попадёт"};
+    static char pb[CPH_PEOPLE_BLOCK_MAX_BYTES];
+    size_t dropped = 0;
     cph_context_t c = cph_context_default();
     c.speaker_name = "Маша \"<script>\"\n";
     c.speaker_maturity = 0.356f;
@@ -62,13 +69,21 @@ static void test_dynamic_known_speaker(void)
     CHECK(strstr(g_d, "заряд батареи: 76%") != NULL);
     CHECK(strstr(g_d, "тебя держат в воздухе: да") != NULL);
     CHECK(strstr(g_d, "ты сейчас едешь: нет") != NULL);
-    CHECK(strstr(g_d, "собеседник: Маша \"<script>\" ") != NULL); /* control char -> space, text kept as data */
     CHECK(strstr(g_d, "speaker_maturity: 0.36") != NULL);
     CHECK(strstr(g_d, "рядом ребёнок: да") != NULL);
-    CHECK(strstr(g_d, "любит динозавров") != NULL);
-    CHECK(strstr(g_d, "строка с переводом и табом") != NULL);
-    CHECK(strstr(g_d, "(нечитаемо)") != NULL);
-    CHECK(strstr(g_d, "девятый") == NULL);
+    /* prompt authority: no free text in the system block */
+    CHECK(strstr(g_d, "Маша") == NULL);
+    CHECK(strstr(g_d, "динозавров") == NULL);
+    REQUIRE(cph_build_people_block(pb, sizeof(pb), &c, &dropped) > 0);
+    CHECK(strncmp(pb, "<данные_о_людях>", strlen("<данные_о_людях>")) == 0);
+    CHECK(strstr(pb, "</данные_о_людях>") != NULL);
+    CHECK(strstr(pb, "имя: Маша \" script \" ") != NULL); /* '<' '>' and control chars -> spaces */
+    CHECK(strstr(pb, "любит динозавров") != NULL);
+    CHECK(strstr(pb, "строка с переводом и табом") != NULL);
+    CHECK(strstr(pb, "(нечитаемо)") != NULL);
+    CHECK(strstr(pb, "девятый") == NULL);
+    CHECK_EQ(dropped, 1);
+    CHECK(cph_utf8_valid(pb, strlen(pb), NULL));
     CHECK(cph_utf8_valid(g_d, strlen(g_d), NULL));
     /* maturity clamps */
     c.speaker_maturity = 7.0f;
@@ -85,6 +100,45 @@ static void test_dynamic_known_speaker(void)
     CHECK(strstr(g_d, "время: неизвестно") != NULL);
     /* too small buffer */
     CHECK_EQ(cph_build_dynamic_prompt(g_d, 32, &c), 0);
+}
+
+/* Review finding 3: 8 facts of maximum size never make the prompt fail; facts that do not fit are dropped */
+static void test_worst_case_context_fits(void)
+{
+    static char fact[CPH_MEMORY_FACT_MAX_BYTES + 50];
+    static const char *facts[CPH_MEMORY_FACTS_MAX];
+    static char name[CPH_NAME_MAX_BYTES + 20];
+    static char pb[CPH_PEOPLE_BLOCK_MAX_BYTES];
+    cph_context_t c = cph_context_default();
+    size_t i, dropped = 7, n;
+    for (i = 0; i < (CPH_MEMORY_FACT_MAX_BYTES + 40) / 2; i++) {
+        memcpy(fact + 2 * i, "а", 2);
+    }
+    fact[2 * i] = '\0';
+    for (i = 0; i < CPH_NAME_MAX_BYTES / 2 + 5; i++) {
+        memcpy(name + 2 * i, "я", 2);
+    }
+    name[2 * i] = '\0';
+    for (i = 0; i < CPH_MEMORY_FACTS_MAX; i++) {
+        facts[i] = fact;
+    }
+    c.speaker_name = name;
+    c.speaker_maturity = 0.5f;
+    c.hour = 10;
+    c.battery_pct = 80;
+    c.memory_facts = facts;
+    c.memory_fact_count = CPH_MEMORY_FACTS_MAX;
+    n = cph_build_dynamic_prompt(g_d, sizeof(g_d), &c);
+    CHECK(n > 0 && n < CPH_DYNAMIC_PROMPT_MAX_BYTES / 2);
+    n = cph_build_people_block(pb, sizeof(pb), &c, &dropped);
+    CHECK(n > 0);
+    CHECK_EQ(dropped, 0); /* sized for the true worst case */
+    CHECK(strstr(pb, "</данные_о_людях>") != NULL);
+    /* a smaller buffer degrades gracefully: facts dropped, block still closed */
+    n = cph_build_people_block(pb, 700, &c, &dropped);
+    CHECK(n > 0);
+    CHECK(dropped >= 5);
+    CHECK(strstr(pb, "</данные_о_людях>") != NULL);
 }
 
 static void test_dynamic_long_name_and_facts_are_clipped(void)
@@ -217,6 +271,7 @@ int main(void)
     RUN(test_static_prompt_is_stable);
     RUN(test_dynamic_unknown_speaker_child_safe);
     RUN(test_dynamic_known_speaker);
+    RUN(test_worst_case_context_fits);
     RUN(test_dynamic_long_name_and_facts_are_clipped);
     RUN(test_history_ring);
     RUN(test_history_property);

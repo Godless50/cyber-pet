@@ -1,9 +1,12 @@
 /*
  * Build check for the AI harness on ESP-IDF: wires the LLM chain, Deepgram STT (REST + live WebSocket),
- * ElevenLabs TTS and the dialogue turn to the esp_http_client transport, the esp-tls stream and the
- * hardware RNG, and links everything. It does not bring up a network (Wi-Fi on the P4 needs esp_hosted,
- * out of scope): `s_network_ready` stays false, so the request paths are compiled and linked but not
- * executed; the app only reports the memory layout.
+ * ElevenLabs TTS and the streaming dialogue turn to the cph_http1 / esp-tls transports (one for LLM +
+ * STT, a second one for TTS: the streaming turn synthesises segments while the LLM stream is open), the
+ * esp-tls stream and the hardware RNG, and links everything. The turn runs in its own task with
+ * CPH_TURN_TASK_STACK bytes of stack (see README "Стек задачи"). It does not bring up a network (Wi-Fi
+ * on the P4 needs esp_hosted, out of scope): `s_network_ready` stays false, so the request paths are
+ * compiled and linked but not executed; the app only reports the memory layout and the stack high-water
+ * mark.
  */
 #include <stdio.h>
 #include <string.h>
@@ -14,6 +17,12 @@
 #include "cph_harness.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+
+/* Worst case measured with stack_check.py on the ESP build (core chain incl. two nested TLS calls of the
+ * streaming turn) plus margin; see components/cp_harness/README.md "Стек задачи". */
+#define CPH_TURN_TASK_STACK (24 * 1024)
 
 static const char *TAG = "cph_check";
 
@@ -24,8 +33,10 @@ static volatile bool s_network_ready = false;
 
 typedef struct {
     cph_harness_t harness;
-    cph_esp_transport_t transport;
-    cph_esp_stream_t stream;
+    cph_esp_transport_t transport;     /* LLM + STT REST */
+    cph_esp_transport_t tts_transport; /* TTS: a second connection, used while the LLM stream is open */
+    cph_esp_stream_t stream;           /* live STT WebSocket */
+    cph_stream_state_t stream_state;
     cph_stt_t stt;
     cph_tts_t tts;
     cph_stt_stream_t live;
@@ -58,7 +69,7 @@ static size_t mic_read(void *user, uint8_t *buf, size_t cap, uint32_t timeout_ms
     return 0;
 }
 
-void app_main(void)
+static void turn_task(void *arg)
 {
     cph_provider_t providers[2];
     cph_harness_config_t hc;
@@ -69,8 +80,10 @@ void app_main(void)
     size_t ws_size;
     void *ws;
     app_state_t *a = (app_state_t *)big_alloc(sizeof(app_state_t));
+    (void)arg;
     if (a == NULL) {
         ESP_LOGE(TAG, "no memory for %u bytes of state", (unsigned)sizeof(app_state_t));
+        vTaskDelete(NULL);
         return;
     }
     memset(a, 0, sizeof(*a));
@@ -89,9 +102,10 @@ void app_main(void)
     providers[1].cfg.api_key = k_key_placeholder;
 
     cph_esp_transport_config_defaults(&tc);
-    if (cph_esp_transport_init(&a->transport, &tc) != ESP_OK) {
+    if (cph_esp_transport_init(&a->transport, &tc) != ESP_OK || cph_esp_transport_init(&a->tts_transport, &tc) != ESP_OK) {
         ESP_LOGE(TAG, "transport init failed");
         heap_caps_free(a);
+        vTaskDelete(NULL);
         return;
     }
     cph_esp_stream_init(&a->stream);
@@ -105,6 +119,7 @@ void app_main(void)
     if (ws == NULL) {
         ESP_LOGE(TAG, "no memory for the %u byte workspace", (unsigned)ws_size);
         heap_caps_free(a);
+        vTaskDelete(NULL);
         return;
     }
     hc.workspace = ws;
@@ -120,7 +135,8 @@ void app_main(void)
     ttc.api_key = k_key_placeholder;
     ttc.voice_id = "VOICE_ID_FROM_ELEVENLABS";
     if (st == CPH_OK) {
-        st = cph_tts_init(&a->tts, &cph_tts_elevenlabs, &ttc, hc.transport, hc.clock, 20000);
+        st = cph_tts_init(&a->tts, &cph_tts_elevenlabs, &ttc, cph_esp_transport_iface(&a->tts_transport), hc.clock,
+                          20000);
     }
     cph_stt_stream_cfg_defaults(&a->live_cfg);
     a->live_cfg.api_key = k_key_placeholder;
@@ -143,18 +159,30 @@ void app_main(void)
         d.live_stream = cph_esp_stream_iface(&a->stream);
         d.rng = cph_esp_rng();
         d.live = &a->live;
+        d.stream_state = &a->stream_state;
         memset(&mic, 0, sizeof(mic));
         mic.read = mic_read;
         mic.keep = a->keep;
         mic.keep_cap = sizeof(a->keep);
         spk.write = speaker_write;
         spk.user = NULL;
-        st = cph_dialog_turn_live(&d, &mic, NULL, &spk, &a->turn);
+        st = cph_dialog_turn_live_stream(&d, &mic, NULL, &spk, &a->turn);
         ESP_LOGI(TAG, "turn: %s, path %s, stt %u ms, llm %u ms, tts ttfb %u ms, end->audio %u ms", cph_status_name(st),
                  cph_stt_path_name(a->turn.stt_path), (unsigned)a->turn.stt_ms, (unsigned)a->turn.llm_ms,
                  (unsigned)a->turn.tts_ttfb_ms, (unsigned)a->turn.end_to_first_audio_ms);
     }
+    ESP_LOGI(TAG, "turn task stack: %u of %u bytes never used", (unsigned)uxTaskGetStackHighWaterMark(NULL),
+             (unsigned)CPH_TURN_TASK_STACK);
     cph_esp_transport_deinit(&a->transport);
+    cph_esp_transport_deinit(&a->tts_transport);
     heap_caps_free(ws);
     heap_caps_free(a);
+    vTaskDelete(NULL);
+}
+
+void app_main(void)
+{
+    if (xTaskCreate(turn_task, "cph_turn", CPH_TURN_TASK_STACK, NULL, 5, NULL) != pdPASS) {
+        ESP_LOGE(TAG, "cannot create the turn task (%u bytes of stack)", (unsigned)CPH_TURN_TASK_STACK);
+    }
 }

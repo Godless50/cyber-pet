@@ -41,7 +41,8 @@ static void answer(const cph_dialog_t *d, const cph_context_t *ctx, const char *
     st = cph_harness_ask(d->llm, ctx, text, len, &out->llm);
     out->llm_ms = dnow(d) - t0;
     if (st != CPH_OK) {
-        set_canned(out, CPH_CANNED_NOT_HEARD);
+        /* the transcript itself was unusable -> "not heard"; an internal error is not the user's fault */
+        set_canned(out, st == CPH_ERR_INPUT ? CPH_CANNED_NOT_HEARD : CPH_CANNED_BROKEN);
         return;
     }
     out->reply = &out->llm.reply;
@@ -64,6 +65,91 @@ static void answer(const cph_dialog_t *d, const cph_context_t *ctx, const char *
     }
 }
 
+static bool speak_segment(void *user, const char *text, size_t len, uint32_t index)
+{
+    cph_dialog_result_t *out = (cph_dialog_result_t *)user;
+    const cph_dialog_t *d = out->dlg;
+    cph_tts_result_t *r = &out->seg_tts;
+    (void)index;
+    if (out->tts_dead) {
+        return true; /* keep completing the answer; nothing more is voiced */
+    }
+    out->tts_called = true;
+    if (cph_tts_speak_ctx(d->tts, text, len, out->spoken_len > 0 ? out->spoken : NULL, out->sink, r) != CPH_OK) {
+        r->audio_bytes = 0;
+        r->outcome = CPH_OUT_BUILD_ERROR;
+    }
+    if (out->tts_segments == 0) {
+        out->tts = *r;
+        out->tts_ttfb_ms = r->ttfb_ms;
+        if (r->first_audio_at != 0) {
+            out->end_to_first_audio_ms = r->first_audio_at - out->speech_end_ms;
+        }
+    } else {
+        out->tts.audio_bytes += r->audio_bytes;
+        out->tts.total_ms += r->total_ms;
+        if (out->tts.first_audio_at == 0 && r->first_audio_at != 0) {
+            out->tts.first_audio_at = r->first_audio_at;
+            out->end_to_first_audio_ms = r->first_audio_at - out->speech_end_ms;
+        }
+    }
+    out->tts_segments++;
+    if (r->audio_bytes == 0 && r->outcome != CPH_OUT_OK) {
+        out->tts_dead = true;
+    }
+    if (out->spoken_len + len + 1 < sizeof(out->spoken)) {
+        memcpy(out->spoken + out->spoken_len, text, len);
+        out->spoken_len += len;
+        out->spoken[out->spoken_len] = '\0';
+    }
+    return !out->tts_dead;
+}
+
+static void answer_stream(const cph_dialog_t *d, const cph_context_t *ctx, const char *text, size_t len,
+                          uint32_t speech_end, const cph_audio_sink_t *sink, cph_dialog_result_t *out)
+{
+    cph_stream_callbacks_t cb;
+    uint32_t t0;
+    cph_status_t st;
+    size_t i;
+    if (len == 0) {
+        set_canned(out, CPH_CANNED_NOT_HEARD);
+        return;
+    }
+    out->dlg = d;
+    out->sink = sink;
+    out->speech_end_ms = speech_end;
+    out->llm_streamed = true;
+    cb.on_segment = speak_segment;
+    cb.user = out;
+    cb.segmenter = d->segmenter;
+    if (cb.segmenter.min_chars == 0 && cb.segmenter.max_chars == 0) {
+        cb.segmenter = cph_segmenter_defaults();
+    }
+    t0 = dnow(d);
+    out->llm_called = true;
+    st = cph_harness_ask_stream(d->llm, d->stream_state, ctx, text, len, &cb, &out->llm);
+    out->llm_ms = dnow(d) - t0;
+    if (st != CPH_OK) {
+        set_canned(out, st == CPH_ERR_INPUT ? CPH_CANNED_NOT_HEARD : CPH_CANNED_BROKEN);
+        return;
+    }
+    out->llm_first_segment_ms = out->llm.first_segment_ms;
+    for (i = 0; i < out->llm.attempt_count; i++) {
+        if ((int)out->llm.attempts[i].provider_index == out->llm.provider_index && out->llm.attempts[i].ttft_ms != 0) {
+            out->llm_ttft_ms = out->llm.attempts[i].ttft_ms;
+        }
+    }
+    out->reply = &out->llm.reply;
+    if (out->llm.source == CPH_SRC_CANNED) {
+        out->canned = out->llm.canned_phrase;
+        return;
+    }
+    if (out->tts_called && out->tts.audio_bytes == 0 && out->tts_dead) {
+        out->canned = CPH_CANNED_NO_VOICE; /* nothing was heard; mood / motions of a full reply stay */
+    }
+}
+
 static void init_out(cph_dialog_result_t *out)
 {
     memset(out, 0, sizeof(*out));
@@ -79,11 +165,22 @@ static bool rest_stt(const cph_dialog_t *d, const cph_audio_source_t *audio, cph
     return cph_stt_transcribe(d->stt, audio, &out->stt) == CPH_OK && out->stt.outcome == CPH_OUT_OK;
 }
 
-cph_status_t cph_dialog_turn(const cph_dialog_t *d, const cph_audio_source_t *audio, uint32_t speech_end_ms,
-                             const cph_context_t *ctx, const cph_audio_sink_t *sink, cph_dialog_result_t *out)
+static void answer_any(const cph_dialog_t *d, const cph_context_t *ctx, const char *text, size_t len,
+                       uint32_t speech_end, const cph_audio_sink_t *sink, cph_dialog_result_t *out, bool stream)
+{
+    if (stream) {
+        answer_stream(d, ctx, text, len, speech_end, sink, out);
+    } else {
+        answer(d, ctx, text, len, speech_end, sink, out);
+    }
+}
+
+static cph_status_t turn_rest(const cph_dialog_t *d, const cph_audio_source_t *audio, uint32_t speech_end_ms,
+                              const cph_context_t *ctx, const cph_audio_sink_t *sink, cph_dialog_result_t *out,
+                              bool stream)
 {
     if (d == NULL || d->stt == NULL || d->llm == NULL || d->tts == NULL || d->clock.now_ms == NULL || audio == NULL ||
-        sink == NULL || out == NULL) {
+        sink == NULL || out == NULL || (stream && d->stream_state == NULL)) {
         return CPH_ERR_ARG;
     }
     init_out(out);
@@ -96,10 +193,22 @@ cph_status_t cph_dialog_turn(const cph_dialog_t *d, const cph_audio_source_t *au
         set_canned(out, CPH_CANNED_NOT_HEARD);
     } else {
         out->stt_ms = dnow(d) - speech_end_ms;
-        answer(d, ctx, out->stt.text, out->stt.text_len, speech_end_ms, sink, out);
+        answer_any(d, ctx, out->stt.text, out->stt.text_len, speech_end_ms, sink, out, stream);
     }
     out->total_ms = dnow(d) - speech_end_ms;
     return CPH_OK;
+}
+
+cph_status_t cph_dialog_turn(const cph_dialog_t *d, const cph_audio_source_t *audio, uint32_t speech_end_ms,
+                             const cph_context_t *ctx, const cph_audio_sink_t *sink, cph_dialog_result_t *out)
+{
+    return turn_rest(d, audio, speech_end_ms, ctx, sink, out, false);
+}
+
+cph_status_t cph_dialog_turn_stream(const cph_dialog_t *d, const cph_audio_source_t *audio, uint32_t speech_end_ms,
+                                    const cph_context_t *ctx, const cph_audio_sink_t *sink, cph_dialog_result_t *out)
+{
+    return turn_rest(d, audio, speech_end_ms, ctx, sink, out, true);
 }
 
 /* ---- live ---- */
@@ -160,9 +269,9 @@ static bool reconnect(live_ctx_t *c)
 
 static void drain_events(live_ctx_t *c)
 {
-    cph_stt_event_t ev;
+    cph_stt_event_t *ev = &c->out->live_ev;
     while (c->live) {
-        cph_ws_err_t e = cph_stt_stream_poll(c->d->live, 0, &ev);
+        cph_ws_err_t e = cph_stt_stream_poll(c->d->live, 0, ev);
         if (e == CPH_WS_TIMEOUT) {
             return;
         }
@@ -170,20 +279,27 @@ static void drain_events(live_ctx_t *c)
             c->live = reconnect(c);
             return;
         }
-        forward_event(c, &ev);
+        forward_event(c, ev);
+        if (ev->type == CPH_SE_ERROR) {
+            /* server error / unreadable result: the live transcript cannot be trusted -> REST at the end,
+             * no reconnect (the same message would come again) */
+            cph_stt_stream_abort(c->d->live);
+            c->live = false;
+            return;
+        }
     }
 }
 
-cph_status_t cph_dialog_turn_live(const cph_dialog_t *d, const cph_live_audio_t *a, const cph_context_t *ctx,
-                                  const cph_audio_sink_t *sink, cph_dialog_result_t *out)
+static cph_status_t turn_live(const cph_dialog_t *d, const cph_live_audio_t *a, const cph_context_t *ctx,
+                              const cph_audio_sink_t *sink, cph_dialog_result_t *out, bool stream)
 {
     live_ctx_t c;
-    uint8_t buf[3200]; /* 100 ms at 16 kHz mono PCM16 */
+    uint8_t *buf = out != NULL ? out->live_buf : NULL; /* 100 ms at 16 kHz mono PCM16, off the stack */
     uint32_t t_start, speech_end, max_ms;
     bool eos = false, have_text = false;
     if (d == NULL || d->stt == NULL || d->llm == NULL || d->tts == NULL || d->clock.now_ms == NULL ||
         d->live_cfg == NULL || d->live == NULL || a == NULL || a->read == NULL || a->keep == NULL || sink == NULL ||
-        out == NULL) {
+        out == NULL || (stream && d->stream_state == NULL)) {
         return CPH_ERR_ARG;
     }
     init_out(out);
@@ -196,8 +312,8 @@ cph_status_t cph_dialog_turn_live(const cph_dialog_t *d, const cph_live_audio_t 
     c.live = open_session(&c) || open_session(&c); /* one retry */
     out->stt_path = c.live ? CPH_STT_PATH_LIVE : CPH_STT_PATH_REST_FALLBACK;
     while (!eos && dnow(d) - t_start < max_ms) {
-        size_t n = a->read(a->user, buf, sizeof(buf), 20, &eos);
-        if (n > sizeof(buf)) {
+        size_t n = a->read(a->user, buf, sizeof(out->live_buf), 20, &eos);
+        if (n > sizeof(out->live_buf)) {
             n = 0;
         }
         n -= n % cph_pcm_frame_bytes(d->live_cfg->format);
@@ -240,8 +356,20 @@ cph_status_t cph_dialog_turn_live(const cph_dialog_t *d, const cph_live_audio_t 
     if (!have_text) {
         set_canned(out, CPH_CANNED_NOT_HEARD);
     } else {
-        answer(d, ctx, out->stt.text, out->stt.text_len, speech_end, sink, out);
+        answer_any(d, ctx, out->stt.text, out->stt.text_len, speech_end, sink, out, stream);
     }
     out->total_ms = dnow(d) - speech_end;
     return CPH_OK;
+}
+
+cph_status_t cph_dialog_turn_live(const cph_dialog_t *d, const cph_live_audio_t *a, const cph_context_t *ctx,
+                                  const cph_audio_sink_t *sink, cph_dialog_result_t *out)
+{
+    return turn_live(d, a, ctx, sink, out, false);
+}
+
+cph_status_t cph_dialog_turn_live_stream(const cph_dialog_t *d, const cph_live_audio_t *a, const cph_context_t *ctx,
+                                         const cph_audio_sink_t *sink, cph_dialog_result_t *out)
+{
+    return turn_live(d, a, ctx, sink, out, true);
 }

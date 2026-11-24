@@ -2,6 +2,7 @@
 CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=y
 CONFIG_MBEDTLS_CERTIFICATE_BUNDLE_DEFAULT_FULL=y
 CONFIG_ESP_HTTP_CLIENT_ENABLE_HTTPS=y
-# The harness task needs a few KB of stack (cph_result_t lives in static memory in this app).
-CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
+# The dialogue turn runs in its own task (CPH_TURN_TASK_STACK in main/build_check_main.c, sized from
+# stack_check.py); app_main only creates it.
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=4096
 CONFIG_COMPILER_OPTIMIZATION_SIZE=y

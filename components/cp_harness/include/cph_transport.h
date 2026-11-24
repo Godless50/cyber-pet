@@ -1,13 +1,17 @@
 /*
  * cph_transport - the only I/O the harness core does: one blocking HTTPS POST.
  *
- * Implementations: components/cp_harness_esp (esp_http_client), tools/cph_cli (system curl),
- * host tests (scripted fake). The core never sees sockets or TLS.
+ * Implementations: cph_http1 (portable HTTP/1.1 over a cph_stream_t; on the device over esp-tls,
+ * components/cp_harness_esp), tools/cph_cli (system curl), host tests (scripted fake). The harness
+ * logic never sees sockets or TLS.
  *
  * Contract for post():
  *   - Sends req->body (req->body_len bytes) to req->url with exactly the given headers.
  *   - Must not follow redirects (the auth header would leak to the redirect target).
- *   - Must give up after about req->timeout_ms and return CPH_TR_TIMEOUT.
+ *   - Must give up after about req->timeout_ms and return CPH_TR_TIMEOUT (cph_http1: at most one I/O
+ *     slice later).
+ *   - Any response with a status line is CPH_TR_OK + http_status (401 / 429 / 5xx are statuses, not
+ *     transport errors); a body that ends before it is complete is CPH_TR_IO.
  *   - Writes the response body into resp->body (capacity resp->body_cap, set by the caller), always
  *     NUL-terminated, at most body_cap - 1 bytes. If the server sent more, the excess is discarded and
  *     resp->truncated is set. resp->body_len excludes the terminator.
@@ -27,10 +31,10 @@
  *     chunk sizes, including odd byte counts) and NOT copied into resp->body; resp->body_len counts the
  *     delivered bytes. For a non-2xx status the body still goes into resp->body (error parsing).
  *     on_chunk returning false aborts the transfer (CPH_TR_ABORTED).
- *   Transports may skip connection reuse for such requests.
- *
- * LLM token streaming (SSE) is still not implemented: it would use the same on_chunk delivery with an
- * incremental SSE/JSON parser in the adapter, so the interface already allows it.
+ *   - req->stall_timeout_ms != 0: no response byte for that long -> CPH_TR_TIMEOUT.
+ *   The LLM token stream (SSE) uses the same on_chunk delivery (cph_harness_ask_stream). A transport
+ *   must be re-entrant across INSTANCES: the streaming dialogue runs a TTS request on a second instance
+ *   from inside the LLM request's on_chunk.
  */
 #ifndef CPH_TRANSPORT_H
 #define CPH_TRANSPORT_H

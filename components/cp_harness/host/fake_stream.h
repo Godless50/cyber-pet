@@ -39,6 +39,13 @@ typedef struct {
     const fs_event_t *events;
     size_t nevents;
     uint32_t *now;                  /* fake clock advanced on read timeouts */
+    uint32_t read_advance_ms;       /* clock advance on every SUCCESSFUL read (a slow trickle) */
+    const uint8_t *flood;           /* when the queue is drained: re-queue these bytes (server flood) */
+    size_t flood_len;
+    unsigned flood_max;             /* ... at most this many times */
+    unsigned flood_done;
+    uint32_t connect_delay_ms;      /* clock advance per connect (TCP + TLS time) */
+    bool write_block;               /* writes accept nothing: TIMEOUT after advancing the clock by the timeout */
     /* state */
     bool fired[FS_MAX_EVENTS];
     uint8_t in[FS_IN_CAP];

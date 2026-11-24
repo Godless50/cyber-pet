@@ -535,6 +535,104 @@ static void test_fuzz_deepgram_parser(void)
     CHECK(ok > 1000);
 }
 
+/* Review #2: a server that floods PONG/PING frames (each read succeeds, the clock advances slowly)
+ * must not keep cph_ws_recv inside past its deadline. Before the fix the deadline was only checked
+ * after an idle read: recv returned only when the flood ended (here after ~20 s instead of ~1 s). */
+static void test_recv_deadline_under_control_flood(void)
+{
+    static uint8_t pong[16], ping[16];
+    cph_ws_message_t m;
+    uint32_t t0;
+    size_t n;
+    /* slow trickle: every successful read costs 5 ms, 4000 pongs available */
+    fs_init(&g_srv, &g_now);
+    REQUIRE(connect_default() == CPH_WS_OK);
+    n = fs_frame(pong, 0x8A, NULL, 0);
+    g_srv.flood = pong;
+    g_srv.flood_len = n;
+    g_srv.flood_max = 4000;
+    g_srv.read_chunk = 64;
+    g_srv.read_advance_ms = 5;
+    t0 = g_now;
+    CHECK_EQ(cph_ws_recv(&g_ws, &m, 1000), CPH_WS_TIMEOUT);
+    CHECK(g_now - t0 <= 1000u + 5u);          /* deadline + one read slice */
+    CHECK(g_srv.flood_done < g_srv.flood_max); /* returned before the flood ended */
+    CHECK_EQ(g_ws.state, CPH_WSS_OPEN);       /* a flood is not a protocol error */
+    /* instant flood (clock does not move): the per-call control frame cap returns */
+    fs_init(&g_srv, &g_now);
+    REQUIRE(connect_default() == CPH_WS_OK);
+    n = fs_frame(ping, 0x89, (const uint8_t *)"p", 1);
+    g_srv.flood = ping;
+    g_srv.flood_len = n;
+    g_srv.flood_max = 100000;
+    g_srv.read_chunk = 64;
+    t0 = g_now;
+    CHECK_EQ(cph_ws_recv(&g_ws, &m, 1000), CPH_WS_TIMEOUT);
+    CHECK(g_srv.flood_done <= 64u + 1u);
+    CHECK(g_now == t0);
+    /* a real message behind a short burst still arrives */
+    fs_init(&g_srv, &g_now);
+    REQUIRE(connect_default() == CPH_WS_OK);
+    {
+        static uint8_t burst[4096];
+        unsigned i;
+        n = 0;
+        for (i = 0; i < 20; i++) {
+            n += fs_frame(burst + n, 0x8A, NULL, 0);
+        }
+        n += fs_text(burst + n, "{\"type\":\"Metadata\"}");
+        fs_push(&g_srv, burst, n);
+    }
+    CHECK_EQ(cph_ws_recv(&g_ws, &m, 1000), CPH_WS_OK);
+    CHECK_EQ(m.type, CPH_WS_OP_TEXT);
+}
+
+/* send against a peer that accepts nothing: returns TIMEOUT within timeout + one slice, connection kept
+ * (busy), nothing half-sent; a cut after a partial frame is IO (tx_partial). */
+static void test_send_blocked_peer(void)
+{
+    static uint8_t data[4000];
+    uint32_t t0;
+    fs_init(&g_srv, &g_now);
+    REQUIRE(connect_default() == CPH_WS_OK);
+    g_srv.write_block = true;
+    t0 = g_now;
+    CHECK_EQ(cph_ws_send(&g_ws, CPH_WS_OP_BINARY, data, sizeof(data), 200), CPH_WS_TIMEOUT);
+    CHECK(g_now - t0 <= 200u + 200u);
+    CHECK_EQ(g_ws.state, CPH_WSS_OPEN);
+    g_srv.write_block = false;
+    CHECK_EQ(cph_ws_send(&g_ws, CPH_WS_OP_BINARY, data, sizeof(data), 200), CPH_WS_OK);
+    CHECK_EQ(g_srv.audio_bytes, sizeof(data));
+}
+
+/* Review #10c: a handshake request that does not fit ws->hs (long path) is refused with BAD_ARG and the
+ * scratch that already holds the start of the request (with the Authorization header) is wiped. */
+static void test_handshake_overflow_wipes_secret(void)
+{
+    static const cph_header_t hdr[] = {{"Authorization", "Token sk-dg-SECRET-0123456789", true}};
+    static char path[1880]; /* the request overflows inside the Authorization header */
+    size_t i;
+    path[0] = '/';
+    for (i = 1; i < sizeof(path) - 1; i++) {
+        path[i] = 'p';
+    }
+    path[sizeof(path) - 1] = '\0';
+    fs_init(&g_srv, &g_now);
+    memset(&g_ws, 0, sizeof(g_ws));
+    CHECK_EQ(cph_ws_connect(&g_ws, fs_stream(&g_srv), test_rng(&g_rng_state), test_clock(), "api.deepgram.com", 443,
+                            true, path, hdr, 1, 0, 3000),
+             CPH_WS_BAD_ARG);
+    CHECK_EQ(g_srv.connects, 0);
+    {
+        size_t j;
+        bool zero = true;
+        for (j = 0; j < sizeof(g_ws.hs); j++) {
+            zero = zero && g_ws.hs[j] == 0;
+        }
+        CHECK(zero);
+    }
+}
+
 int main(void)
 {
     heap_meter_install();
@@ -545,6 +643,9 @@ int main(void)
     RUN(test_protocol_violations);
     RUN(test_client_send_masking_and_ping);
     RUN(test_client_protocol_error_and_drop);
+    RUN(test_handshake_overflow_wipes_secret);
+    RUN(test_recv_deadline_under_control_flood);
+    RUN(test_send_blocked_peer);
     RUN(test_fuzz_frame_parser);
     RUN(test_fuzz_deepgram_parser);
     CHECK_EQ(heap_meter_live_blocks(), 0);

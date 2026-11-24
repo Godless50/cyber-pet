@@ -230,6 +230,9 @@ static cph_stream_err_t fs_connect(void *ctx, const char *host, uint16_t port, b
         s->connect_failures--;
         return CPH_ST_CONNECT;
     }
+    if (s->now != NULL) {
+        *s->now += s->connect_delay_ms;
+    }
     snprintf(s->host, sizeof(s->host), "%s", host);
     s->port = port;
     s->tls = tls;
@@ -251,7 +254,15 @@ static cph_stream_err_t fs_read(void *ctx, uint8_t *buf, size_t cap, size_t *got
     if (!s->connected) {
         return CPH_ST_IO;
     }
+    if (s->in_pos >= s->in_len && s->flood != NULL && s->flood_done < s->flood_max && !s->dropped) {
+        s->flood_done++;
+        s->in_pos = s->in_len = 0; /* drained: reuse the queue */
+        fs_push(s, s->flood, s->flood_len);
+    }
     if (s->in_pos < s->in_len) {
+        if (s->now != NULL) {
+            *s->now += s->read_advance_ms;
+        }
         n = s->read_chunk != 0 ? s->read_chunk : 1 + xs(&s->seed) % 64u;
         if (n > cap) {
             n = cap;
@@ -277,10 +288,15 @@ static cph_stream_err_t fs_write(void *ctx, const uint8_t *buf, size_t len, size
 {
     fake_ws_server_t *s = (fake_ws_server_t *)ctx;
     size_t n = len;
-    (void)timeout_ms;
     *written = 0;
     if (!s->connected || s->dropped) {
         return CPH_ST_IO;
+    }
+    if (s->write_block && s->handshake_done) {
+        if (s->now != NULL) {
+            *s->now += timeout_ms;
+        }
+        return CPH_ST_TIMEOUT;
     }
     if (s->write_chunk != 0 && n > s->write_chunk) {
         n = s->write_chunk;

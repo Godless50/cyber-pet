@@ -53,7 +53,9 @@ typedef struct {
     uint32_t write_timeout_ms;    /* per feed(), default 200 */
     uint32_t keepalive_ms;        /* KeepAlive after this much send-idle time, default 4000 [НЕ ПРОВЕРЕНО] */
     uint32_t finalize_timeout_ms; /* end of speech -> final transcript, default 2500 */
-    size_t max_message;           /* default 16384 */
+    size_t max_message;           /* default 32768 (= CPH_WS_MAX_MESSAGE_BYTES): a long final Results
+                                     message with word timings (~80 bytes per word) must fit */
+    bool allow_insecure;          /* permit tls=false while an API key is set (local tests only), default false */
 } cph_stt_stream_cfg_t;
 
 void cph_stt_stream_cfg_defaults(cph_stt_stream_cfg_t *cfg);
@@ -81,7 +83,11 @@ typedef struct {
     uint32_t at_ms;                 /* clock value when the event was received */
 } cph_stt_event_t;
 
-/* Parses one Deepgram live server message (exposed for fuzzing). false = not a valid message. */
+#define CPH_LIVE_JSON_MAX_VALUES 8192u
+
+/* Parses one Deepgram live server message (exposed for fuzzing). false = not a valid message.
+ * A Results message that cannot be parsed (too complex / malformed) yields CPH_SE_ERROR, so the turn
+ * falls back to REST instead of silently dropping words. json must be NUL-terminated at json[len]. */
 bool cph_deepgram_live_parse(const char *json, size_t len, cph_stt_event_t *ev);
 
 typedef struct {
@@ -102,6 +108,7 @@ typedef struct {
     uint32_t finals, interims, keepalives;
     cph_ws_err_t last_err;
     uint16_t close_code;
+    cph_stt_event_t finish_ev;   /* internal: event buffer of cph_stt_stream_finish (kept off the stack) */
 } cph_stt_stream_t;
 
 /* Builds the path + query of the upgrade request into s->path (also used by cph_cli to print it). */

@@ -9,3 +9,10 @@ set(EXTRA_COMPONENT_DIRS
 set(COMPONENTS main)
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 project(cph_build_check)
+
+# Stack measurement (review #7): GCC per-function stack usage + call graph of the harness core, read by
+# components/cp_harness/host/stack_check.py (the *.ci files land next to the objects in the build dir).
+idf_component_get_property(cph_lib cp_harness COMPONENT_LIB)
+target_compile_options(${cph_lib} PRIVATE -fstack-usage -fcallgraph-info=su)
+idf_component_get_property(cjson_lib json COMPONENT_LIB)
+target_compile_options(${cjson_lib} PRIVATE -fstack-usage -fcallgraph-info=su)

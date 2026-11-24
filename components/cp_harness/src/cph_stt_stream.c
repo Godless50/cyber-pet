@@ -27,7 +27,7 @@ void cph_stt_stream_cfg_defaults(cph_stt_stream_cfg_t *cfg)
     cfg->write_timeout_ms = 200;
     cfg->keepalive_ms = 4000;
     cfg->finalize_timeout_ms = 2500;
-    cfg->max_message = 16384;
+    cfg->max_message = CPH_WS_MAX_MESSAGE_BYTES;
 }
 
 static bool printable(const char *s, size_t max)
@@ -66,6 +66,9 @@ cph_status_t cph_stt_stream_cfg_validate(const cph_stt_stream_cfg_t *c)
         c->keepalive_ms < 500 || c->finalize_timeout_ms < 100 || c->finalize_timeout_ms > 60000 ||
         c->max_message < 1024 || c->max_message > CPH_WS_MAX_MESSAGE_BYTES) {
         return CPH_ERR_CONFIG;
+    }
+    if (!c->tls && c->api_key[0] != '\0' && !c->allow_insecure) {
+        return CPH_ERR_CONFIG; /* never send the key in clear text unless explicitly allowed */
     }
     return CPH_OK;
 }
@@ -154,9 +157,20 @@ bool cph_deepgram_live_parse(const char *json, size_t len, cph_stt_event_t *ev)
     const char *type;
     memset(ev, 0, sizeof(*ev));
     ev->type = CPH_SE_OTHER;
-    root = cph_json_parse_limited(json, len, &tc);
+    /* Results messages carry word timings: allow up to CPH_LIVE_JSON_MAX_VALUES values (a message is at most
+     * CPH_WS_MAX_MESSAGE_BYTES, i.e. < 8192 values); DOM bound ~ 8192 x sizeof(cJSON) */
+    tc = !cph_json_within_limits(json, len, 12, CPH_LIVE_JSON_MAX_VALUES);
+    root = tc ? NULL : cJSON_ParseWithLength(json, len);
     if (!cJSON_IsObject(root)) {
         cJSON_Delete(root);
+        if (len > 20 && memchr(json, '{', len) != NULL && strstr(json, "\"Results\"") != NULL) {
+            /* a Results message we cannot read: never silently lose final words */
+            ev->type = CPH_SE_ERROR;
+            memcpy(ev->text, "unreadable Results message", 26);
+            ev->text_len = 26;
+            ev->text[26] = '\0';
+            return true;
+        }
         return false;
     }
     type = cph_json_get_str(root, "type");
@@ -279,8 +293,12 @@ static cph_ws_err_t send_text(cph_stt_stream_t *s, const char *json)
 
 cph_ws_err_t cph_stt_stream_feed(cph_stt_stream_t *s, const uint8_t *pcm, size_t len)
 {
-    size_t fb = cph_pcm_frame_bytes(s->cfg.format);
-    if (s == NULL || (pcm == NULL && len > 0) || fb == 0 || len % fb != 0) {
+    size_t fb;
+    if (s == NULL) {
+        return CPH_WS_BAD_ARG;
+    }
+    fb = cph_pcm_frame_bytes(s->cfg.format);
+    if ((pcm == NULL && len > 0) || fb == 0 || len % fb != 0) {
         return CPH_WS_BAD_ARG;
     }
     if (!s->open || s->finalize_sent) {
@@ -289,6 +307,10 @@ cph_ws_err_t cph_stt_stream_feed(cph_stt_stream_t *s, const uint8_t *pcm, size_t
     while (len > 0) {
         size_t n = len < 8192u ? len : 8192u;
         cph_ws_err_t e = cph_ws_send(&s->ws, CPH_WS_OP_BINARY, pcm, n, s->cfg.write_timeout_ms);
+        if (e == CPH_WS_TIMEOUT) {
+            s->last_err = e;
+            return e; /* busy: this part was not sent, the session stays open */
+        }
         if (e != CPH_WS_OK) {
             s->open = false;
             s->last_err = e;
@@ -369,13 +391,14 @@ cph_ws_err_t cph_stt_stream_poll(cph_stt_stream_t *s, uint32_t timeout_ms, cph_s
 cph_ws_err_t cph_stt_stream_finish(cph_stt_stream_t *s, void (*on_event)(void *user, const cph_stt_event_t *ev),
                                    void *user)
 {
-    cph_stt_event_t ev;
+    cph_stt_event_t *evp;
     uint32_t deadline;
     cph_ws_err_t e = CPH_WS_OK;
     bool server_error = false;
     if (s == NULL) {
         return CPH_WS_BAD_ARG;
     }
+    evp = &s->finish_ev;
     if (!s->open) {
         return s->last_err == CPH_WS_OK ? CPH_WS_CLOSED : s->last_err;
     }
@@ -390,27 +413,27 @@ cph_ws_err_t cph_stt_stream_finish(cph_stt_stream_t *s, void (*on_event)(void *u
         if (left <= 0) {
             break;
         }
-        e = cph_stt_stream_poll(s, (uint32_t)left, &ev);
+        e = cph_stt_stream_poll(s, (uint32_t)left, evp);
         if (e == CPH_WS_TIMEOUT) {
             break;
         }
         if (e != CPH_WS_OK) {
             if (on_event != NULL) {
-                on_event(user, &ev);
+                on_event(user, evp);
             }
             break;
         }
         if (on_event != NULL) {
-            on_event(user, &ev);
+            on_event(user, evp);
         }
-        if (ev.type == CPH_SE_FINAL && ev.from_finalize) {
+        if (evp->type == CPH_SE_FINAL && evp->from_finalize) {
             s->finalize_confirmed = true;
             break;
         }
-        if (ev.type == CPH_SE_METADATA) {
+        if (evp->type == CPH_SE_METADATA) {
             break;
         }
-        if (ev.type == CPH_SE_ERROR) {
+        if (evp->type == CPH_SE_ERROR) {
             server_error = true;
             break;
         }
@@ -421,13 +444,13 @@ cph_ws_err_t cph_stt_stream_finish(cph_stt_stream_t *s, void (*on_event)(void *u
             uint32_t d2 = now_ms(s) + 500u;
             for (;;) {
                 int32_t left = (int32_t)(d2 - now_ms(s));
-                if (left <= 0 || cph_stt_stream_poll(s, (uint32_t)left, &ev) != CPH_WS_OK) {
+                if (left <= 0 || cph_stt_stream_poll(s, (uint32_t)left, evp) != CPH_WS_OK) {
                     break;
                 }
                 if (on_event != NULL) {
-                    on_event(user, &ev);
+                    on_event(user, evp);
                 }
-                if (ev.type == CPH_SE_METADATA) {
+                if (evp->type == CPH_SE_METADATA) {
                     break;
                 }
             }

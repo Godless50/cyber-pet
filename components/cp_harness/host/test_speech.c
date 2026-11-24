@@ -988,6 +988,287 @@ static void test_live_finalize_deadline(void)
     CHECK_EQ(cph_stt_stream_feed(&g_live, g_pcm, 2), CPH_WS_CLOSED);
 }
 
+/* ---- review regressions ---- */
+
+/* Review #4: a frame bigger than the 8-byte carry (8 ch x 16 bit = 16 bytes, 2 ch x 32 bit) overflowed
+ * cph_tts_t.carry with hostile chunk sizes. Now refused at init; supported multi-byte frames keep whole
+ * frames across arbitrary chunks. */
+static size_t g_frame_bad;
+static bool frame4_write(void *user, const uint8_t *pcm, size_t len)
+{
+    (void)user;
+    if (len % 4 != 0) {
+        g_frame_bad++;
+    }
+    if (g_sink_len + len <= sizeof(g_sink)) {
+        memcpy(g_sink + g_sink_len, pcm, len);
+    }
+    g_sink_len += len;
+    return true;
+}
+
+static void test_tts_frame_carry_bound(void)
+{
+    cph_tts_cfg_t tc;
+    cph_tts_t t;
+    size_t chunk;
+    fake_step_t s[1];
+    fake_extra_t x[1];
+    cph_tts_cfg_defaults(&tc);
+    tc.api_key = EL_KEY;
+    tc.voice_id = "JBFqnCBsd6RMkjVDRZzb";
+    fake_init(&g_net, NULL, 0);
+    tc.format.channels = 8; /* 16-byte frames */
+    CHECK_EQ(cph_tts_init(&t, &cph_tts_elevenlabs, &tc, fake_transport(&g_net), fake_clock(&g_net), 20000),
+             CPH_ERR_CONFIG);
+    tc.format.channels = 2;
+    tc.format.bits = 32; /* 8-byte frames: the largest that fits */
+    CHECK_EQ(cph_tts_init(&t, &cph_tts_elevenlabs, &tc, fake_transport(&g_net), fake_clock(&g_net), 20000), CPH_OK);
+    tc.format.channels = 3; /* 12-byte frames */
+    CHECK_EQ(cph_tts_init(&t, &cph_tts_elevenlabs, &tc, fake_transport(&g_net), fake_clock(&g_net), 20000),
+             CPH_ERR_CONFIG);
+    tc.format.channels = 2;
+    tc.format.bits = 16; /* 4-byte frames, hostile chunking */
+    for (chunk = 1; chunk <= 9; chunk++) {
+        cph_tts_result_t r;
+        cph_audio_sink_t sk;
+        memset(s, 0, sizeof(s));
+        memset(x, 0, sizeof(x));
+        s[0].status = 200;
+        s[0].body = (const char *)g_tts_audio;
+        x[0].body_len = sizeof(g_tts_audio); /* 6401 = 1600 frames + 1 byte */
+        x[0].chunk = chunk;
+        fake_init(&g_net, s, 1);
+        g_net.extras = x;
+        REQUIRE(cph_tts_init(&t, &cph_tts_elevenlabs, &tc, fake_transport(&g_net), fake_clock(&g_net), 20000) == CPH_OK);
+        sk.write = frame4_write;
+        sk.user = NULL;
+        g_sink_len = 0;
+        g_frame_bad = 0;
+        REQUIRE(cph_tts_speak(&t, "Привет!", strlen("Привет!"), &sk, &r) == CPH_OK);
+        CHECK_EQ(r.outcome, CPH_OUT_OK);
+        CHECK_EQ(g_frame_bad, 0);
+        CHECK_EQ(g_sink_len, 6400);
+        CHECK(memcmp(g_sink, g_tts_audio, 6400) == 0);
+        CHECK(r.dropped_tail);
+    }
+}
+
+/* Review #10a/#10b: no key in clear text unless allowed; feed(NULL) is a BAD_ARG, not a NULL dereference */
+static void test_live_insecure_and_null(void)
+{
+    cph_stt_stream_cfg_t c;
+    cph_stt_stream_cfg_defaults(&c);
+    c.api_key = DG_KEY;
+    c.tls = false;
+    CHECK_EQ(cph_stt_stream_cfg_validate(&c), CPH_ERR_CONFIG);
+    fs_init(&g_srv, &g_net.now);
+    CHECK_EQ(cph_stt_stream_open(&g_live, &c, fs_stream(&g_srv), test_rng(&g_rng), fake_clock(&g_net)), CPH_WS_BAD_ARG);
+    CHECK_EQ(g_srv.connects, 0); /* nothing was sent anywhere */
+    c.allow_insecure = true;
+    CHECK_EQ(cph_stt_stream_cfg_validate(&c), CPH_OK);
+    c.api_key = "";
+    c.allow_insecure = false;
+    CHECK_EQ(cph_stt_stream_cfg_validate(&c), CPH_OK); /* local mock without a key */
+    CHECK_EQ(cph_stt_stream_feed(NULL, g_pcm, 2), CPH_WS_BAD_ARG);
+    CHECK_EQ(cph_stt_stream_feed(NULL, NULL, 0), CPH_WS_BAD_ARG);
+}
+
+/* Review #6 (feed contract): a peer that does not accept data -> feed returns TIMEOUT ("busy") within
+ * write_timeout + one slice, the session stays open and the audio can be fed again later. */
+static void test_live_feed_busy(void)
+{
+    cph_stt_stream_cfg_t c;
+    uint32_t t0;
+    cph_stt_stream_cfg_defaults(&c);
+    fs_init(&g_srv, &g_net.now);
+    REQUIRE(cph_stt_stream_open(&g_live, &c, fs_stream(&g_srv), test_rng(&g_rng), fake_clock(&g_net)) == CPH_WS_OK);
+    g_srv.write_block = true;
+    t0 = g_net.now;
+    CHECK_EQ(cph_stt_stream_feed(&g_live, g_pcm, 3200), CPH_WS_TIMEOUT);
+    CHECK(g_net.now - t0 <= c.write_timeout_ms + 200u);
+    CHECK(g_live.open);
+    g_srv.write_block = false;
+    CHECK_EQ(cph_stt_stream_feed(&g_live, g_pcm, 3200), CPH_WS_OK);
+    CHECK_EQ(g_srv.audio_bytes, 3200);
+    cph_stt_stream_abort(&g_live);
+}
+
+/* Review #10g: a long final Results message (word timings, ~1800 JSON values, ~25 KB) is parsed - before,
+ * the 1024-value DOM cap rejected it and the final words were silently lost. A message we cannot parse at
+ * all becomes CPH_SE_ERROR -> the turn goes to REST once, no reconnect loop. */
+static char g_long[34000];
+static size_t long_results(char *out, size_t cap, unsigned words, bool deep)
+{
+    size_t n = 0;
+    unsigned i;
+    n += (size_t)snprintf(out + n, cap - n,
+                          "{\"type\":\"Results\",\"channel_index\":[0,1],\"duration\":9.0,\"start\":0.0,\"is_final\":true,"
+                          "\"speech_final\":true,\"from_finalize\":true,\"channel\":{\"alternatives\":[{\"transcript\":"
+                          "\"Привет, робот!\",\"confidence\":0.9,\"words\":[");
+    for (i = 0; i < words; i++) {
+        n += (size_t)snprintf(out + n, cap - n,
+                              "%s{\"word\":\"w%u\",\"start\":%u.01,\"end\":%u.02,\"confidence\":0.99,\"punctuated_word\":"
+                              "\"w%u\"}",
+                              i == 0 ? "" : ",", i, i, i, i);
+    }
+    n += (size_t)snprintf(out + n, cap - n, "]}]},\"metadata\":{\"request_id\":\"r\"}");
+    if (deep) {
+        n += (size_t)snprintf(out + n, cap - n, ",\"x\":[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]");
+    }
+    n += (size_t)snprintf(out + n, cap - n, "}");
+    return n;
+}
+
+static void test_live_long_results(void)
+{
+    static cph_stt_event_t ev;
+    size_t n = long_results(g_long, sizeof(g_long), 300, false);
+    CHECK(n > 20000 && n < CPH_WS_MAX_MESSAGE_BYTES);
+    REQUIRE(cph_deepgram_live_parse(g_long, n, &ev));
+    CHECK_EQ(ev.type, CPH_SE_FINAL);
+    CHECK_STR(ev.text, "Привет, робот!");
+    n = long_results(g_long, sizeof(g_long), 10, true);
+    REQUIRE(cph_deepgram_live_parse(g_long, n, &ev));
+    CHECK_EQ(ev.type, CPH_SE_ERROR);
+    /* in a turn: the unreadable message ends the live path, REST gives the transcript, one connect only */
+    {
+        static fs_event_t fev[1];
+        static uint8_t fr[34100];
+        fake_step_t s[2];
+        fake_extra_t x[2];
+        cph_dialog_t d;
+        static cph_dialog_result_t r;
+        live_src_t ls;
+        cph_live_audio_t a;
+        cph_audio_sink_t sk;
+        memset(s, 0, sizeof(s));
+        memset(x, 0, sizeof(x));
+        s[0].status = 200;
+        s[0].body = k_dg_ok;
+        s[1].status = 200;
+        s[1].body = k_llm_silent;
+        setup(s, 2, x);
+        harness_setup();
+        fs_init(&g_srv, &g_net.now);
+        memset(fev, 0, sizeof(fev));
+        fev[0].trig = FS_AFTER_AUDIO;
+        fev[0].audio_bytes = 6400;
+        fev[0].bytes = fr;
+        fev[0].len = fs_text(fr, g_long);
+        g_srv.events = fev;
+        g_srv.nevents = 1;
+        d = live_dialog();
+        a = live_audio(&ls);
+        sk = sink();
+        REQUIRE(cph_dialog_turn_live(&d, &a, NULL, &sk, &r) == CPH_OK);
+        CHECK_EQ(r.stt_path, CPH_STT_PATH_REST_FALLBACK);
+        CHECK_STR(r.stt.text, "Привет, робот! Как дела?");
+        CHECK_EQ(g_srv.connects, 1);
+        CHECK_EQ(r.live_reconnects, 0);
+        CHECK_EQ(g_net.body_lens[0], 44 + sizeof(g_pcm));
+    }
+}
+
+/* Review #10f: audio recorded while the socket is being connected is not lost. Capture runs on the clock
+ * (32 bytes per ms); connecting takes 800 ms; the source is a queue, so the first read returns what was
+ * recorded meanwhile and the server receives the utterance from its very first sample. */
+typedef struct {
+    uint32_t t0;
+    size_t pos;
+} rec_src_t;
+
+static size_t rec_read(void *user, uint8_t *buf, size_t cap, uint32_t timeout_ms, bool *eos)
+{
+    rec_src_t *rs = (rec_src_t *)user;
+    size_t recorded = (size_t)(g_net.now - rs->t0) * 32u, n;
+    if (recorded > sizeof(g_pcm)) {
+        recorded = sizeof(g_pcm);
+    }
+    n = recorded - rs->pos;
+    if (n == 0) {
+        g_net.now += timeout_ms; /* wait for the microphone */
+        *eos = rs->pos >= sizeof(g_pcm);
+        return 0;
+    }
+    if (n > cap) {
+        n = cap;
+    }
+    memcpy(buf, g_pcm + rs->pos, n);
+    rs->pos += n;
+    *eos = rs->pos >= sizeof(g_pcm);
+    return n;
+}
+
+static void test_live_audio_during_connect(void)
+{
+    static fs_event_t ev[1];
+    static uint8_t fin[2048];
+    fake_step_t s[1];
+    fake_extra_t x[1];
+    cph_dialog_t d;
+    static cph_dialog_result_t r;
+    rec_src_t rs;
+    cph_live_audio_t a;
+    cph_audio_sink_t sk;
+    memset(s, 0, sizeof(s));
+    memset(x, 0, sizeof(x));
+    s[0].status = 200;
+    s[0].body = k_llm_silent;
+    setup(s, 1, x);
+    harness_setup();
+    fs_init(&g_srv, &g_net.now);
+    g_srv.connect_delay_ms = 800;
+    memset(ev, 0, sizeof(ev));
+    ev[0].trig = FS_ON_TEXT;
+    ev[0].text_contains = "Finalize";
+    ev[0].bytes = fin;
+    ev[0].len = script_frames(fin, k_final, 1);
+    g_srv.events = ev;
+    g_srv.nevents = 1;
+    d = live_dialog();
+    memset(&a, 0, sizeof(a));
+    rs.t0 = g_net.now; /* the user starts speaking as the turn starts */
+    rs.pos = 0;
+    a.read = rec_read;
+    a.user = &rs;
+    a.keep = g_keep;
+    a.keep_cap = sizeof(g_keep);
+    sk = sink();
+    REQUIRE(cph_dialog_turn_live(&d, &a, NULL, &sk, &r) == CPH_OK);
+    CHECK_EQ(r.stt_path, CPH_STT_PATH_LIVE);
+    CHECK_EQ(g_srv.audio_bytes, sizeof(g_pcm));
+    CHECK(memcmp(g_srv.audio, g_pcm, sizeof(g_pcm)) == 0); /* starts with the first sample */
+    CHECK_STR(r.stt.text, "робот!");
+}
+
+/* Review #3 (mapping): an internal harness error (here: an uninitialised harness -> CPH_ERR_ARG; in the
+ * reported case CPH_ERR_NO_SPACE) after a good transcript is "broken", not "I did not hear you". */
+static void test_dialog_internal_error_is_broken(void)
+{
+    static cph_harness_t dead;
+    fake_step_t s[1];
+    fake_extra_t x[1];
+    cph_dialog_t d;
+    static cph_dialog_result_t r;
+    cph_mem_audio_t mem;
+    cph_audio_source_t src;
+    cph_audio_sink_t sk;
+    memset(s, 0, sizeof(s));
+    memset(x, 0, sizeof(x));
+    s[0].status = 200;
+    s[0].body = k_dg_ok;
+    setup(s, 1, x);
+    memset(&dead, 0, sizeof(dead));
+    d = dialog();
+    d.llm = &dead;
+    src = cph_mem_audio_source(&mem, g_pcm, sizeof(g_pcm));
+    sk = sink();
+    REQUIRE(cph_dialog_turn(&d, &src, 0, NULL, &sk, &r) == CPH_OK);
+    CHECK_STR(r.stt.text, "Привет, робот! Как дела?");
+    CHECK_EQ(r.canned, CPH_CANNED_BROKEN);
+}
+
 int main(void)
 {
     heap_meter_install();
@@ -998,11 +1279,17 @@ int main(void)
     RUN(test_tts_request);
     RUN(test_tts_streaming_chunks);
     RUN(test_tts_failures);
+    RUN(test_tts_frame_carry_bound);
     RUN(test_dialog_rest);
     RUN(test_dialog_fallbacks);
+    RUN(test_dialog_internal_error_is_broken);
     RUN(test_dialog_live_session);
     RUN(test_dialog_live_drop_reconnect_and_rest);
     RUN(test_live_finalize_deadline);
+    RUN(test_live_insecure_and_null);
+    RUN(test_live_feed_busy);
+    RUN(test_live_long_results);
+    RUN(test_live_audio_during_connect);
     CHECK_EQ(heap_meter_live_blocks(), 0);
     free(g_ws);
     return test_summary("test_speech");

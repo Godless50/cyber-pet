@@ -34,7 +34,8 @@ typedef struct {
     const char *models[CPH_SPEECH_MAX_MODELS]; /* default "eleven_flash_v2_5", "eleven_multilingual_v2" */
     size_t model_count;
     const char *output_format; /* default "pcm_16000" */
-    cph_pcm_format_t format;   /* what output_format means for the sink, default 16 kHz mono PCM16 LE */
+    cph_pcm_format_t format;   /* what output_format means for the sink, default 16 kHz mono PCM16 LE;
+                                  frame size (channels * bits / 8) must be <= 8 bytes */
     const char *language_code; /* ISO 639-1, default "ru"; "" = not sent */
     const char *language_code_skip; /* not sent to models whose id contains this, default "multilingual_v2" */
     int16_t stability_pct;     /* voice_settings.stability * 100, -1 = not sent (voice default) */
@@ -49,6 +50,7 @@ typedef struct {
     uint8_t max_attempts;      /* per model, default 1 */
     uint16_t max_text_bytes;   /* default 1000, <= CPH_TTS_TEXT_MAX_BYTES */
     bool allow_http;
+    bool send_previous_text;   /* per-segment synthesis: send "previous_text" (SDK field), default true */
 } cph_tts_cfg_t;
 
 void cph_tts_cfg_defaults(cph_tts_cfg_t *cfg);
@@ -110,6 +112,9 @@ cph_status_t cph_tts_init(cph_tts_t *t, const cph_tts_adapter_t *adapter, const 
  * CPH_ERR_INPUT for bad text; CPH_OK otherwise (see out->outcome).
  */
 cph_status_t cph_tts_speak(cph_tts_t *t, const char *text, size_t len, const cph_audio_sink_t *sink, cph_tts_result_t *out);
+/* Same as cph_tts_speak, with the text already spoken of the same reply (previous_text, may be NULL). */
+cph_status_t cph_tts_speak_ctx(cph_tts_t *t, const char *text, size_t len, const char *previous_text,
+                               const cph_audio_sink_t *sink, cph_tts_result_t *out);
 cph_status_t cph_tts_build_request(cph_tts_t *t, size_t index, const char *text, size_t len, const cph_request_t **out);
 void cph_tts_wipe_secrets(cph_tts_t *t);
 

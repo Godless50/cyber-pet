@@ -2,6 +2,7 @@
 
 #include <string.h>
 #include <sys/select.h>
+#include <sys/socket.h>
 #include <sys/time.h>
 
 #include "esp_crt_bundle.h"
@@ -16,6 +17,16 @@ void cph_esp_stream_init(cph_esp_stream_t *s)
 {
     memset(s, 0, sizeof(*s));
     s->fd = -1;
+    s->io_slice_ms = CPH_ESP_STREAM_SLICE_MS;
+}
+
+static bool set_io_timeouts(int fd, uint32_t ms)
+{
+    struct timeval tv;
+    tv.tv_sec = (time_t)(ms / 1000u);
+    tv.tv_usec = (suseconds_t)((ms % 1000u) * 1000u);
+    return setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) == 0 &&
+           setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) == 0;
 }
 
 static void st_close(void *ctx)
@@ -36,12 +47,15 @@ static cph_stream_err_t st_connect(void *ctx, const char *host, uint16_t port, b
     esp_tls_cfg_t cfg;
     esp_tls_error_handle_t eh = NULL;
     int ret;
-    if (host == NULL || port == 0 || timeout_ms > (uint32_t)INT32_MAX) {
+    if (host == NULL || port == 0 || timeout_ms > (uint32_t)INT32_MAX || s->io_slice_ms < 10u ||
+        s->io_slice_ms > 5000u) {
         return CPH_ST_BAD_ARG;
     }
     st_close(s);
     memset(&cfg, 0, sizeof(cfg));
-    cfg.timeout_ms = (int)timeout_ms;
+    /* esp-tls checks its timeout between handshake steps, each step may block one SO_RCVTIMEO (= this
+     * value): half the budget for each keeps connect + handshake within timeout_ms */
+    cfg.timeout_ms = (int)(timeout_ms / 2u > 250u ? timeout_ms / 2u : 250u);
     cfg.is_plain_tcp = !tls;
     if (tls) {
         cfg.crt_bundle_attach = esp_crt_bundle_attach;
@@ -65,7 +79,7 @@ static cph_stream_err_t st_connect(void *ctx, const char *host, uint16_t port, b
         st_close(s);
         return e;
     }
-    if (esp_tls_get_conn_sockfd(s->tls, &s->fd) != ESP_OK) {
+    if (esp_tls_get_conn_sockfd(s->tls, &s->fd) != ESP_OK || !set_io_timeouts(s->fd, s->io_slice_ms)) {
         st_close(s);
         return CPH_ST_IO;
     }
@@ -134,7 +148,7 @@ static cph_stream_err_t st_write(void *ctx, const uint8_t *buf, size_t len, size
     if (w < 0) {
         return CPH_ST_IO;
     }
-    n = esp_tls_conn_write(s->tls, buf, len);
+    n = esp_tls_conn_write(s->tls, buf, len > 1024u ? 1024u : len);
     if (n > 0) {
         *written = (size_t)n;
         return CPH_ST_OK;

@@ -101,6 +101,7 @@ typedef struct {
     bool speech_mismatch;        /* complete document disagreed with the incremental speech */
     uint16_t segments;           /* speech segments delivered in total */
     uint32_t first_segment_ms;   /* ask start -> first segment (0 = none) */
+    uint8_t memory_facts_dropped;/* facts that did not fit the people block */
 } cph_result_t;
 
 typedef struct {
@@ -143,6 +144,10 @@ typedef struct cph_harness_s {
     size_t static_len;
     char *dynamic_prompt;
     char *user_text;
+    char *people;        /* untrusted data block of the current ask */
+    char *user_combined; /* scratch2 for adapters */
+    size_t facts_dropped;
+    bool ctx_lifted, ctx_inhibited; /* robot state of the current ask (action gating) */
     char *url;
     char *auth;
     char *req_body;
@@ -224,6 +229,10 @@ const cph_history_t *cph_harness_history(const cph_harness_t *h);
  */
 cph_status_t cph_harness_build_request(cph_harness_t *h, size_t index, const cph_context_t *ctx,
                                        const char *user_text, size_t len, const cph_request_t **out);
+/* The same for the request cph_harness_ask_stream sends (streaming body when the provider has
+ * cfg.stream, otherwise the buffered one). */
+cph_status_t cph_harness_build_stream_request(cph_harness_t *h, size_t index, const cph_context_t *ctx,
+                                              const char *user_text, size_t len, const cph_request_t **out);
 void cph_harness_wipe_secrets(cph_harness_t *h);
 
 #ifdef __cplusplus

@@ -149,6 +149,7 @@ typedef struct {
     uint16_t close_code;
     bool close_sent;
     uint32_t handshake_ms;
+    uint8_t tx_partial; /* internal: a frame is partly on the wire */
 } cph_ws_t;
 
 /*
@@ -159,9 +160,14 @@ typedef struct {
 cph_ws_err_t cph_ws_connect(cph_ws_t *ws, cph_stream_t stream, cph_rng_t rng, cph_clock_t clock, const char *host,
                             uint16_t port, bool tls, const char *path_query, const cph_header_t *extra_headers,
                             size_t extra_count, size_t max_message, uint32_t timeout_ms);
-/* Sends one unfragmented, masked message (TEXT or BINARY) within timeout_ms. */
+/*
+ * Sends one unfragmented, masked message (TEXT or BINARY). Returns within timeout_ms plus one stream
+ * write slice. CPH_WS_TIMEOUT = busy: nothing of the frame was written, the connection is intact and the
+ * caller may retry; CPH_WS_IO = the frame was cut mid-way, the connection was dropped.
+ */
 cph_ws_err_t cph_ws_send(cph_ws_t *ws, uint8_t opcode, const uint8_t *data, size_t len, uint32_t timeout_ms);
-/* Waits up to timeout_ms for the next data message; answers pings, skips pongs, handles close. */
+/* Waits up to timeout_ms (plus one stream read slice) for the next data message; answers pings, skips
+ * pongs (at most 64 control frames per call), handles close. */
 cph_ws_err_t cph_ws_recv(cph_ws_t *ws, cph_ws_message_t *m, uint32_t timeout_ms);
 /* Close handshake (send close code, wait for the server's close up to timeout_ms), then closes the stream. */
 cph_ws_err_t cph_ws_close(cph_ws_t *ws, uint16_t code, uint32_t timeout_ms);

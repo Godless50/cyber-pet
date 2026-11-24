@@ -435,11 +435,16 @@ static bool sentence_end_before_space(const cph_segmenter_t *g)
 
 static void add_cp(cph_segmenter_t *g, const char *cp, size_t n)
 {
-    bool newline = n == 1 && cp[0] == '\n';
-    char c0 = cp[0];
+    size_t pos = 0;
+    uint32_t code = cph_utf8_next(cp, n, &pos);
+    cph_cp_class_t cls = cph_cp_class(code);
+    bool newline = code == '\n' || code == 0x2028u || code == 0x2029u;
+    if (cls == CPH_CP_DROP) {
+        return; /* zero-width / bidi controls vanish (as in the validator) */
+    }
     if (!g->started) {
-        if (n == 1 && is_ws(c0)) {
-            return;
+        if (cls == CPH_CP_SPACE || code == ' ') {
+            return; /* leading whitespace / control characters vanish (as in the validator) */
         }
         g->started = true;
     }
@@ -447,7 +452,7 @@ static void add_cp(cph_segmenter_t *g, const char *cp, size_t n)
         g->blocked = true;
         return;
     }
-    if (n == 1 && ((unsigned char)c0 < 0x20u || c0 == 0x7F)) {
+    if (cls == CPH_CP_SPACE) {
         g->buf[g->len++] = ' '; /* same as the final validator */
     } else {
         memcpy(g->buf + g->len, cp, n);

@@ -52,6 +52,7 @@ size_t cph_harness_workspace_size(const cph_harness_config_t *cfg)
         return 0;
     }
     return CPH_STATIC_PROMPT_MAX_BYTES + CPH_DYNAMIC_PROMPT_MAX_BYTES + (CPH_USER_TEXT_MAX_BYTES + 1u) +
+           CPH_PEOPLE_BLOCK_MAX_BYTES + (CPH_PEOPLE_BLOCK_MAX_BYTES + CPH_USER_TEXT_MAX_BYTES + 4u) +
            URL_BUF_BYTES + AUTH_BUF_BYTES + cfg->request_buf_bytes + cfg->response_buf_bytes + text_buf_bytes(cfg);
 }
 
@@ -110,6 +111,10 @@ cph_status_t cph_harness_init(cph_harness_t *h, const cph_harness_config_t *cfg)
     w += CPH_DYNAMIC_PROMPT_MAX_BYTES;
     h->user_text = w;
     w += CPH_USER_TEXT_MAX_BYTES + 1u;
+    h->people = w;
+    w += CPH_PEOPLE_BLOCK_MAX_BYTES;
+    h->user_combined = w;
+    w += CPH_PEOPLE_BLOCK_MAX_BYTES + CPH_USER_TEXT_MAX_BYTES + 4u;
     h->url = w;
     w += URL_BUF_BYTES;
     h->auth = w;
@@ -128,6 +133,8 @@ cph_status_t cph_harness_init(cph_harness_t *h, const cph_harness_config_t *cfg)
     h->req.body_cap = cfg->request_buf_bytes;
     h->req.scratch = h->text;
     h->req.scratch_cap = text_buf_bytes(cfg);
+    h->req.scratch2 = h->user_combined;
+    h->req.scratch2_cap = CPH_PEOPLE_BLOCK_MAX_BYTES + CPH_USER_TEXT_MAX_BYTES + 4u;
 
     h->static_len = cph_build_static_prompt(h->static_prompt, CPH_STATIC_PROMPT_MAX_BYTES, cfg->persona, &h->cfg.limits);
     if (h->static_len == 0) {
@@ -175,8 +182,11 @@ static cph_status_t prepare_input(cph_harness_t *h, const cph_context_t *ctx, co
     memcpy(h->user_text, user_text, len);
     h->user_text[len] = '\0';
     if (cph_build_dynamic_prompt(h->dynamic_prompt, CPH_DYNAMIC_PROMPT_MAX_BYTES, ctx) == 0) {
-        return CPH_ERR_NO_SPACE;
+        return CPH_ERR_NO_SPACE; /* cannot happen: the block is sized for its worst case (test_prompt) */
     }
+    (void)cph_build_people_block(h->people, CPH_PEOPLE_BLOCK_MAX_BYTES, ctx, &h->facts_dropped);
+    h->ctx_lifted = ctx != NULL && ctx->lifted;
+    h->ctx_inhibited = ctx != NULL && ctx->motion_inhibited;
     return CPH_OK;
 }
 
@@ -190,6 +200,7 @@ static cph_status_t build_for(cph_harness_t *h, size_t index)
     parts.dynamic_prompt = h->dynamic_prompt;
     parts.history = &h->history;
     parts.user_text = h->user_text;
+    parts.people_block = h->people;
     schema = (cJSON *)cph_contract_schema_create();
     if (schema == NULL) {
         return CPH_ERR_JSON;
@@ -214,6 +225,27 @@ cph_status_t cph_harness_build_request(cph_harness_t *h, size_t index, const cph
         return st;
     }
     st = build_for(h, index);
+    if (st != CPH_OK) {
+        return st;
+    }
+    *out = &h->req;
+    return CPH_OK;
+}
+
+cph_status_t cph_harness_build_stream_request(cph_harness_t *h, size_t index, const cph_context_t *ctx,
+                                              const char *user_text, size_t len, const cph_request_t **out)
+{
+    cph_status_t st;
+    if (h == NULL || !h->initialised || out == NULL || index >= h->cfg.provider_count) {
+        return CPH_ERR_ARG;
+    }
+    st = prepare_input(h, ctx, user_text, len);
+    if (st != CPH_OK) {
+        return st;
+    }
+    h->req.stream = h->providers[index].cfg.stream;
+    st = build_for(h, index);
+    h->req.stream = false;
     if (st != CPH_OK) {
         return st;
     }
@@ -419,7 +451,11 @@ static cph_outcome_t run_attempt(cph_harness_t *h, size_t i, uint32_t timeout_ms
         o = pr.outcome;
     }
     if (o == CPH_OUT_OK) {
-        cph_contract_result_t cr = cph_contract_parse(pr.text, pr.text_len, &h->cfg.limits, &out->reply);
+        cph_motion_gate_t gate;
+        cph_contract_result_t cr;
+        gate.lifted = h->ctx_lifted;
+        gate.motion_inhibited = h->ctx_inhibited;
+        cr = cph_contract_parse_gated(pr.text, pr.text_len, &h->cfg.limits, &gate, &out->reply);
         if (cr != CPH_CONTRACT_OK) {
             o = CPH_OUT_INVALID_CONTRACT;
         }
@@ -462,6 +498,7 @@ cph_status_t cph_harness_ask(cph_harness_t *h, const cph_context_t *ctx, const c
         return st;
     }
     start = now_ms(h);
+    out->memory_facts_dropped = (uint8_t)(h->facts_dropped > 255u ? 255u : h->facts_dropped);
     deadline_ms = h->cfg.total_deadline_ms;
 
     for (i = 0; i < h->cfg.provider_count; i++) {
@@ -504,6 +541,331 @@ cph_status_t cph_harness_ask(cph_harness_t *h, const cph_context_t *ctx, const c
             }
             if (!retry_same(o) || b->open) {
                 break; /* no retry for this outcome, or the breaker just opened */
+            }
+        }
+    }
+canned:
+    fill_canned(out);
+    out->total_ms = now_ms(h) - start;
+    return CPH_OK;
+}
+
+/* ======================= streaming ask (SSE) ======================= */
+
+static bool stream_segment(void *user, const char *text, size_t len)
+{
+    cph_stream_state_t *st = (cph_stream_state_t *)user;
+    uint32_t now = now_ms(st->h);
+    bool keep = true;
+    if (st->spoken_len + len <= CPH_SPEECH_MAX_BYTES) {
+        memcpy(st->spoken + st->spoken_len, text, len);
+        st->spoken_len += len;
+        st->spoken[st->spoken_len] = '\0';
+    }
+    st->committed = true;
+    if (st->attempt != NULL) {
+        if (st->attempt->segments == 0) {
+            st->attempt->ttfs_ms = now - st->t0;
+            if (st->attempt->ttfs_ms == 0) {
+                st->attempt->ttfs_ms = 1; /* 0 means "none" */
+            }
+        }
+        st->attempt->segments++;
+    }
+    if (st->result->segments == 0) {
+        st->result->first_segment_ms = now - st->ask_start;
+    }
+    st->result->segments++;
+    if (!st->user_stopped && st->cb != NULL && st->cb->on_segment != NULL) {
+        keep = st->cb->on_segment(st->cb->user, text, len, (uint32_t)(st->result->segments - 1u));
+        if (!keep) {
+            st->user_stopped = true;
+        }
+    }
+    return keep;
+}
+
+static void stream_speech_bytes(void *user, const char *bytes, size_t len)
+{
+    cph_stream_state_t *st = (cph_stream_state_t *)user;
+    cph_segmenter_feed(&st->seg, bytes, len);
+}
+
+static void stream_text(void *user, const char *text, size_t len)
+{
+    cph_stream_state_t *st = (cph_stream_state_t *)user;
+    if (st->attempt != NULL && st->attempt->ttft_ms == 0) {
+        st->attempt->ttft_ms = now_ms(st->h) - st->t0;
+        if (st->attempt->ttft_ms == 0) {
+            st->attempt->ttft_ms = 1;
+        }
+    }
+    if (st->text_len + len >= st->text_cap) {
+        st->text_overflow = true;
+        return;
+    }
+    memcpy(st->h->text + st->text_len, text, len);
+    st->text_len += len;
+    st->h->text[st->text_len] = '\0';
+    cph_jscan_feed(&st->scan, text, len);
+    if (st->scan.speech_done && !st->seg.blocked) {
+        cph_segmenter_finish(&st->seg);
+    }
+}
+
+static bool stream_sse_event(void *user, const char *event, const char *data, size_t len)
+{
+    cph_stream_state_t *st = (cph_stream_state_t *)user;
+    const cph_provider_t *p = &st->h->providers[st->attempt->provider_index];
+    p->adapter->stream_event(&p->cfg, event, data, len, &st->sout);
+    return !st->text_overflow;
+}
+
+static bool stream_chunk(void *user, const char *data, size_t len)
+{
+    cph_stream_state_t *st = (cph_stream_state_t *)user;
+    return cph_sse_feed(&st->sse, data, len);
+}
+
+static void stream_reset(cph_stream_state_t *st, cph_harness_t *h, const cph_stream_callbacks_t *cb, cph_result_t *out,
+                         cph_attempt_t *a)
+{
+    cph_segmenter_cfg_t sc = cb != NULL ? cb->segmenter : cph_segmenter_defaults();
+    st->h = h;
+    st->cb = cb;
+    st->attempt = a;
+    st->result = out;
+    st->text_len = 0;
+    st->text_cap = text_buf_bytes(&h->cfg);
+    st->text_overflow = false;
+    st->committed = false;
+    st->spoken_len = 0;
+    st->spoken[0] = '\0';
+    if (sc.min_chars == 0 && sc.max_chars == 0) {
+        sc = cph_segmenter_defaults();
+    }
+    cph_sse_init(&st->sse, stream_sse_event, st);
+    cph_jscan_init(&st->scan, stream_speech_bytes, st);
+    cph_segmenter_init(&st->seg, &sc, &h->cfg.limits, stream_segment, st);
+    memset(&st->sout, 0, sizeof(st->sout));
+    st->sout.on_text = stream_text;
+    st->sout.user = st;
+    st->sout.outcome = CPH_OUT_PROTOCOL;
+}
+
+/* Delivers the part of the validated speech that was not spoken during streaming. */
+static void stream_deliver_rest(cph_stream_state_t *st, const cph_reply_t *r)
+{
+    cph_segmenter_cfg_t sc = st->seg.cfg;
+    cph_segmenter_t *g = &st->seg;
+    size_t done = st->spoken_len;
+    if (st->user_stopped || r->speech_len <= done) {
+        return;
+    }
+    cph_segmenter_init(g, &sc, &st->h->cfg.limits, stream_segment, st);
+    g->started = done > 0; /* keep the space that separates the rest from what was already said */
+    g->out_bytes = done;
+    g->out_chars = 0;
+    {
+        size_t chars = 0;
+        (void)cph_utf8_valid(r->speech, done, &chars);
+        g->out_chars = chars;
+    }
+    cph_segmenter_feed(g, r->speech + done, r->speech_len - done);
+    cph_segmenter_finish(g);
+}
+
+/* One streamed attempt; mirrors run_attempt for classification. */
+static cph_outcome_t run_stream_attempt(cph_harness_t *h, cph_stream_state_t *st, size_t i, uint32_t timeout_ms,
+                                        cph_result_t *out, cph_attempt_t *a, const cph_stream_callbacks_t *cb,
+                                        uint32_t *retry_after)
+{
+    const cph_provider_t *p = &h->providers[i];
+    cph_http_request_t rq;
+    cph_http_response_t rs;
+    cph_parse_result_t pr;
+    cph_outcome_t o;
+    cph_transport_err_t te;
+    cph_status_t bst;
+
+    *retry_after = 0;
+    stream_reset(st, h, cb, out, a);
+    a->streamed = true;
+    st->t0 = now_ms(h);
+    h->req.stream = true;
+    bst = build_for(h, i);
+    h->req.stream = false;
+    if (bst != CPH_OK) {
+        a->latency_ms = now_ms(h) - st->t0;
+        return CPH_OUT_BUILD_ERROR;
+    }
+    memset(&rq, 0, sizeof(rq));
+    rq.url = h->req.url;
+    rq.headers = h->req.headers;
+    rq.header_count = h->req.header_count;
+    rq.body = h->req.body;
+    rq.body_len = h->req.body_len;
+    rq.timeout_ms = timeout_ms;
+    rq.stall_timeout_ms = p->cfg.stall_timeout_ms;
+    memset(&rs, 0, sizeof(rs));
+    rs.body = h->resp_body;
+    rs.body_cap = h->cfg.response_buf_bytes;
+    rs.on_chunk = stream_chunk;
+    rs.chunk_user = st;
+    h->resp_body[0] = '\0';
+    te = h->cfg.transport.post(h->cfg.transport.ctx, &rq, &rs);
+    cph_harness_wipe_secrets(h);
+    if (rs.body_len >= rs.body_cap) {
+        rs.body_len = rs.body_cap - 1u;
+    }
+    *retry_after = rs.retry_after_ms;
+    memset(&pr, 0, sizeof(pr));
+    pr.text = h->text;
+    pr.text_cap = text_buf_bytes(&h->cfg);
+    if (te == CPH_TR_TIMEOUT) {
+        o = CPH_OUT_TIMEOUT;
+    } else if (te == CPH_TR_BAD_ARG) {
+        o = CPH_OUT_BUILD_ERROR;
+    } else if (te == CPH_TR_ABORTED) {
+        o = st->text_overflow ? CPH_OUT_RESP_OVERFLOW : CPH_OUT_PROTOCOL; /* SSE overflow / our abort */
+    } else if (te != CPH_TR_OK) {
+        o = CPH_OUT_NETWORK;
+    } else if (rs.http_status < 200 || rs.http_status > 299) {
+        h->resp_body[rs.body_len] = '\0';
+        p->adapter->parse_response(&p->cfg, rs.http_status, h->resp_body, rs.body_len, &pr);
+        o = pr.outcome;
+    } else {
+        (void)cph_sse_finish(&st->sse);
+        if (st->text_overflow) {
+            o = CPH_OUT_RESP_OVERFLOW;
+        } else if (st->sout.done && !st->sout.got_stop) {
+            o = st->sout.outcome == CPH_OUT_OK ? CPH_OUT_PROTOCOL : st->sout.outcome; /* error event / no stop */
+        } else if (!st->sout.got_stop) {
+            o = CPH_OUT_PROTOCOL; /* stream ended without a stop reason */
+        } else {
+            o = st->sout.outcome;
+        }
+        memcpy(pr.error_type, st->sout.error_type, sizeof(pr.error_type));
+        pr.usage = st->sout.usage;
+    }
+    if (o == CPH_OUT_OK) {
+        cph_motion_gate_t gate;
+        cph_contract_result_t cr;
+        gate.lifted = h->ctx_lifted;
+        gate.motion_inhibited = h->ctx_inhibited;
+        cr = cph_contract_parse_gated(h->text, st->text_len, &h->cfg.limits, &gate, &out->reply);
+        a->contract = cr;
+        if (cr != CPH_CONTRACT_OK) {
+            o = CPH_OUT_INVALID_CONTRACT;
+        } else if (st->spoken_len > out->reply.speech_len ||
+                   memcmp(out->reply.speech, st->spoken, st->spoken_len) != 0) {
+            out->speech_mismatch = true;
+            o = CPH_OUT_INVALID_CONTRACT;
+        } else {
+            a->repairs = out->reply.repairs;
+            a->steps_dropped = out->reply.steps_dropped;
+        }
+    }
+    a->outcome = o;
+    a->latency_ms = now_ms(h) - st->t0;
+    a->http_status = rs.http_status;
+    a->usage = pr.usage;
+    memcpy(a->error_type, pr.error_type, sizeof(a->error_type));
+    if (o == CPH_OUT_OK) {
+        out->usage = pr.usage;
+    }
+    cph_secure_zero(&pr.error_message, sizeof(pr.error_message));
+    return o;
+}
+
+static void finish_partial(cph_harness_t *h, cph_stream_state_t *st, size_t i, uint32_t start, cph_result_t *out)
+{
+    size_t chars = 0;
+    out->source = CPH_SRC_LLM;
+    out->partial = true;
+    out->provider_index = (int)i;
+    out->provider_name = h->providers[i].cfg.name;
+    out->canned_phrase = CPH_CANNED_NONE;
+    cph_reply_reset(&out->reply);
+    memcpy(out->reply.speech, st->spoken, st->spoken_len + 1);
+    out->reply.speech_len = (uint16_t)st->spoken_len;
+    (void)cph_utf8_valid(st->spoken, st->spoken_len, &chars);
+    out->reply.speech_chars = (uint16_t)chars;
+    out->total_ms = now_ms(h) - start;
+}
+
+cph_status_t cph_harness_ask_stream(cph_harness_t *h, cph_stream_state_t *st, const cph_context_t *ctx,
+                                    const char *user_text, size_t len, const cph_stream_callbacks_t *cb,
+                                    cph_result_t *out)
+{
+    uint32_t start, deadline_ms;
+    size_t i;
+    cph_status_t s;
+    if (h == NULL || !h->initialised || out == NULL || st == NULL) {
+        return CPH_ERR_ARG;
+    }
+    memset(out, 0, sizeof(*out));
+    cph_reply_reset(&out->reply);
+    out->provider_index = -1;
+    out->provider_name = "";
+    s = prepare_input(h, ctx, user_text, len);
+    if (s != CPH_OK) {
+        return s;
+    }
+    start = now_ms(h);
+    out->memory_facts_dropped = (uint8_t)(h->facts_dropped > 255u ? 255u : h->facts_dropped);
+    st->ask_start = start;
+    deadline_ms = h->cfg.total_deadline_ms;
+    for (i = 0; i < h->cfg.provider_count; i++) {
+        cph_breaker_t *b = &h->breakers[i];
+        uint8_t attempts_here, n;
+        if (b->open && !time_reached(now_ms(h), b->open_until_ms)) {
+            (void)new_attempt(out, i, CPH_OUT_SKIPPED_BREAKER);
+            continue;
+        }
+        attempts_here = b->open ? 1u : h->providers[i].cfg.max_attempts;
+        for (n = 0; n < attempts_here; n++) {
+            uint32_t elapsed = now_ms(h) - start;
+            uint32_t remaining = elapsed < deadline_ms ? deadline_ms - elapsed : 0;
+            uint32_t timeout, retry_after;
+            cph_attempt_t *a;
+            cph_outcome_t o;
+            if (remaining < h->cfg.min_attempt_ms || remaining == 0) {
+                (void)new_attempt(out, i, CPH_OUT_SKIPPED_DEADLINE);
+                goto canned;
+            }
+            if (out->attempt_count >= CPH_MAX_ATTEMPTS) {
+                goto canned;
+            }
+            timeout = h->providers[i].cfg.timeout_ms < remaining ? h->providers[i].cfg.timeout_ms : remaining;
+            a = new_attempt(out, i, CPH_OUT_PROTOCOL);
+            if (h->providers[i].cfg.stream) {
+                o = run_stream_attempt(h, st, i, timeout, out, a, cb, &retry_after);
+            } else {
+                stream_reset(st, h, cb, out, a);
+                o = run_attempt(h, i, timeout, out, a, &retry_after);
+            }
+            breaker_record(h, i, o, retry_after, now_ms(h));
+            if (o != CPH_OUT_OK && st->committed) {
+                finish_partial(h, st, i, start, out); /* spoken segments stand, nothing replaces them */
+                return CPH_OK;
+            }
+            if (o == CPH_OUT_OK) {
+                size_t jl;
+                stream_deliver_rest(st, &out->reply);
+                out->source = CPH_SRC_LLM;
+                out->provider_index = (int)i;
+                out->provider_name = h->providers[i].cfg.name;
+                out->canned_phrase = CPH_CANNED_NONE;
+                out->total_ms = now_ms(h) - start;
+                jl = cph_reply_to_json(&out->reply, h->text, text_buf_bytes(&h->cfg));
+                if (jl > 0) {
+                    (void)cph_history_push(&h->history, h->user_text, len, h->text, jl);
+                }
+                return CPH_OK;
+            }
+            if (!retry_same(o) || b->open) {
+                break;
             }
         }
     }

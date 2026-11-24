@@ -386,8 +386,11 @@ void cph_ws_abort(cph_ws_t *ws)
     ws->state = CPH_WSS_CLOSED;
 }
 
+/* Writes everything before the deadline. TIMEOUT only if NOTHING was written (the caller may try again,
+ * the connection is intact); a frame that was partly written and cannot be completed returns IO. */
 static cph_ws_err_t write_all(cph_ws_t *ws, const uint8_t *d, size_t len, uint32_t deadline)
 {
+    size_t total = len;
     while (len > 0) {
         size_t w = 0;
         cph_stream_err_t e = ws->stream.write(ws->stream.ctx, d, len, &w, left_ms(ws, deadline));
@@ -398,6 +401,9 @@ static cph_ws_err_t write_all(cph_ws_t *ws, const uint8_t *d, size_t len, uint32
         }
         if (e == CPH_ST_TIMEOUT && left_ms(ws, deadline) > 0) {
             continue;
+        }
+        if (e == CPH_ST_TIMEOUT && len == total && ws->tx_partial == 0) {
+            return CPH_WS_TIMEOUT;
         }
         return CPH_WS_IO; /* a half-written frame cannot be recovered */
     }
@@ -411,7 +417,12 @@ static cph_ws_err_t send_frame(cph_ws_t *ws, uint8_t opcode, const uint8_t *data
     cph_ws_err_t e;
     ws->rng.fill(ws->rng.ctx, mask, 4);
     hl = cph_ws_frame_header(hdr, opcode, true, len, mask);
+    ws->tx_partial = 0;
     e = write_all(ws, hdr, hl, deadline);
+    if (e == CPH_WS_TIMEOUT) {
+        return e; /* busy: nothing of this frame left the client */
+    }
+    ws->tx_partial = 1;
     while (e == CPH_WS_OK && off < len) {
         size_t n = len - off < sizeof(ws->tx) ? len - off : sizeof(ws->tx), i;
         for (i = 0; i < n; i++) {
@@ -420,8 +431,10 @@ static cph_ws_err_t send_frame(cph_ws_t *ws, uint8_t opcode, const uint8_t *data
         e = write_all(ws, ws->tx, n, deadline);
         off += n;
     }
+    ws->tx_partial = 0;
     if (e != CPH_WS_OK) {
         cph_ws_abort(ws);
+        e = CPH_WS_IO;
     }
     return e;
 }
@@ -577,6 +590,7 @@ cph_ws_err_t cph_ws_connect(cph_ws_t *ws, cph_stream_t stream, cph_rng_t rng, cp
     cph_sbuf_put(&b, "\r\n");
     req_len = cph_sbuf_finish(&b);
     if (req_len == 0) {
+        cph_secure_zero(ws->hs, sizeof(ws->hs)); /* may hold part of the auth header */
         return CPH_WS_BAD_ARG;
     }
     se = stream.connect(stream.ctx, host, port, tls, timeout_ms);
@@ -667,9 +681,18 @@ static cph_ws_err_t send_close(cph_ws_t *ws, uint16_t code, uint32_t deadline)
 }
 
 /* Core receive loop; returns OK with a data message, or the terminal / timeout condition. */
+/* Control frames answered per recv call before it gives up with TIMEOUT (a ping / pong flood must not keep
+ * the caller inside forever; the deadline is also checked on every iteration). */
+#define CPH_WS_MAX_CONTROL_PER_CALL 64u
+
 static cph_ws_err_t recv_until(cph_ws_t *ws, cph_ws_message_t *m, uint32_t deadline)
 {
+    unsigned controls = 0;
+    bool first_read = true;
     for (;;) {
+        if (controls >= CPH_WS_MAX_CONTROL_PER_CALL) {
+            return CPH_WS_TIMEOUT;
+        }
         if (ws->rx_pos < ws->rx_len) {
             size_t c = 0;
             cph_wsp_event_t ev = cph_ws_parser_feed(&ws->parser, ws->rx + ws->rx_pos, ws->rx_len - ws->rx_pos, &c);
@@ -682,12 +705,15 @@ static cph_ws_err_t recv_until(cph_ws_t *ws, cph_ws_message_t *m, uint32_t deadl
                 m->len = ws->parser.msg_len;
                 return CPH_WS_OK;
             case CPH_WSP_PING:
+                controls++;
                 if (ws->state == CPH_WSS_OPEN &&
                     send_frame(ws, CPH_WS_OP_PONG, ws->parser.ctl, ws->parser.ctl_len, ws_now(ws) + 1000u) != CPH_WS_OK) {
                     return CPH_WS_IO;
                 }
                 continue;
-            case CPH_WSP_PONG: continue;
+            case CPH_WSP_PONG:
+                controls++;
+                continue;
             case CPH_WSP_CLOSE:
                 ws->close_code = ws->parser.close_code;
                 if (!ws->close_sent && ws->state == CPH_WSS_OPEN) {
@@ -707,6 +733,10 @@ static cph_ws_err_t recv_until(cph_ws_t *ws, cph_ws_message_t *m, uint32_t deadl
         if (ws->state == CPH_WSS_CLOSED) {
             return CPH_WS_CLOSED;
         }
+        if (!first_read && left_ms(ws, deadline) == 0) {
+            return CPH_WS_TIMEOUT; /* deadline checked on every iteration, not only after an idle read */
+        }
+        first_read = false;
         {
             size_t got = 0;
             cph_stream_err_t se = ws->stream.read(ws->stream.ctx, ws->rx, sizeof(ws->rx), &got, left_ms(ws, deadline));

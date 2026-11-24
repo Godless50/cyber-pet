@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #include "cJSON.h"
 
@@ -121,7 +122,7 @@ static int load_anthropic(const cJSON *o, cph_anthropic_opts_t *a, char *err, si
     static const char *const thinking[] = {"omit", "adaptive", "disabled", NULL};
     static const char *const cache[] = {"off", "5m", "1h", NULL};
     const char *s = NULL;
-    int v;
+    int v = 0;
     if (o == NULL) {
         return 0;
     }
@@ -160,7 +161,7 @@ static int load_openai(const cJSON *o, cph_openai_opts_t *p, char *err, size_t c
     static const char *const keys[] = {"path", "auth_header", "auth_prefix", "response_format", "max_tokens_field", NULL};
     static const char *const rf[] = {"off", "json_object", "json_schema", NULL};
     const char *s = NULL;
-    int v;
+    int v = 0;
     if (o == NULL) {
         return 0;
     }
@@ -184,8 +185,8 @@ static int load_openai(const cJSON *o, cph_openai_opts_t *p, char *err, size_t c
 static int load_provider(cli_config_t *c, size_t i, const cJSON *o, char *err, size_t cap)
 {
     static const char *const keys[] = {"name", "adapter", "base_url", "model", "key_env", "timeout_ms", "max_attempts",
-                                       "max_tokens", "allow_http", "extra_headers", "extra_body", "anthropic", "openai",
-                                       NULL};
+                                       "max_tokens", "allow_http", "extra_headers", "public_headers", "extra_body", "anthropic",
+                                       "openai", "stream", "stall_timeout_ms", NULL};
     cph_provider_t *p = &c->providers[i];
     const char *adapter = NULL, *env = NULL, *val;
     const cJSON *xh, *xb;
@@ -231,10 +232,41 @@ static int load_provider(cli_config_t *c, size_t i, const cJSON *o, char *err, s
             }
             c->headers[i][p->cfg.extra_header_count].name = h->string;
             c->headers[i][p->cfg.extra_header_count].value = h->valuestring;
-            c->headers[i][p->cfg.extra_header_count].secret = false;
+            /* secret unless listed in "public_headers": extra headers often carry tokens
+             * (gateways, org ids) and must never appear in dump-request output or logs */
+            c->headers[i][p->cfg.extra_header_count].secret = true;
             p->cfg.extra_header_count++;
         }
         p->cfg.extra_headers = c->headers[i];
+    }
+    {
+        const cJSON *ph = cJSON_GetObjectItemCaseSensitive(o, "public_headers"), *n;
+        if (ph != NULL) {
+            if (!cJSON_IsArray(ph)) {
+                return fail(err, cap, "\"public_headers\" must be an array of header names");
+            }
+            cJSON_ArrayForEach(n, ph)
+            {
+                size_t k;
+                bool found = false;
+                if (!cJSON_IsString(n)) {
+                    return fail(err, cap, "\"public_headers\" must be an array of header names");
+                }
+                for (k = 0; k < p->cfg.extra_header_count; k++) {
+                    if (strcasecmp(c->headers[i][k].name, n->valuestring) == 0) {
+                        c->headers[i][k].secret = false;
+                        found = true;
+                    }
+                }
+                if (!found) {
+                    return fail(err, cap, "\"public_headers\": \"%s\" is not in extra_headers", n->valuestring);
+                }
+            }
+        }
+    }
+    if (get_bool(o, "stream", &p->cfg.stream, err, cap) ||
+        get_u32(o, "stall_timeout_ms", &p->cfg.stall_timeout_ms, 100, 120000, err, cap)) {
+        return -1;
     }
     xb = cJSON_GetObjectItemCaseSensitive(o, "extra_body");
     if (xb != NULL) {
@@ -407,7 +439,7 @@ static int load_stt(cli_config_t *c, const cJSON *o, char *err, size_t cap)
     static const char *const containers[] = {"wav", "raw", NULL};
     const char *adapter = "deepgram", *env = NULL, *cont = NULL;
     uint32_t u;
-    int v;
+    int v = 0;
     cph_stt_cfg_defaults(&c->stt);
     c->stt_deadline_ms = 7000;
     if (!cJSON_IsObject(o) || check_keys(o, keys, "stt", err, cap) || get_str(o, "adapter", &adapter, 0, err, cap) ||
@@ -447,7 +479,8 @@ static int load_live(cli_config_t *c, const cJSON *o, char *err, size_t cap)
     static const char *const keys[] = {"host", "port", "tls", "path", "key_env", "auth_scheme", "model", "language",
                                        "interim_results", "endpointing_ms", "utterance_end_ms", "vad_events",
                                        "smart_format", "punctuate", "extra_query", "connect_timeout_ms",
-                                       "write_timeout_ms", "keepalive_ms", "finalize_timeout_ms", "sample_rate", NULL};
+                                       "write_timeout_ms", "keepalive_ms", "finalize_timeout_ms", "sample_rate",
+                                       "allow_insecure", NULL};
     const char *env = c->speech_key_env[0];
     const cJSON *ep;
     uint32_t u;
@@ -460,6 +493,7 @@ static int load_live(cli_config_t *c, const cJSON *o, char *err, size_t cap)
         get_str(o, "auth_scheme", &c->live.auth_scheme, 0, err, cap) || get_str(o, "model", &c->live.model, 0, err, cap) ||
         get_str(o, "language", &c->live.language, 0, err, cap) ||
         get_str(o, "extra_query", &c->live.extra_query, 0, err, cap) || get_bool(o, "tls", &c->live.tls, err, cap) ||
+        get_bool(o, "allow_insecure", &c->live.allow_insecure, err, cap) ||
         get_bool(o, "interim_results", &c->live.interim_results, err, cap) ||
         get_bool(o, "vad_events", &c->live.vad_events, err, cap) ||
         get_bool(o, "smart_format", &c->live.smart_format, err, cap) ||

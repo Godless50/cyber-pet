@@ -109,3 +109,36 @@ size_t cph_utf8_clip_pretty(const char *s, size_t len, size_t max_bytes, size_t 
     }
     return cut;
 }
+
+uint32_t cph_utf8_next(const char *s, size_t len, size_t *pos)
+{
+    const unsigned char *u = (const unsigned char *)s;
+    size_t i = *pos, n = seq_len(u, i, len), k;
+    uint32_t cp;
+    if (n == 0) {
+        *pos = i + 1; /* defensive: invalid input advances one byte */
+        return 0xFFFDu;
+    }
+    if (n == 1) {
+        *pos = i + 1;
+        return u[i];
+    }
+    cp = u[i] & (n == 2 ? 0x1Fu : (n == 3 ? 0x0Fu : 0x07u));
+    for (k = 1; k < n; k++) {
+        cp = (cp << 6) | (uint32_t)(u[i + k] & 0x3Fu);
+    }
+    *pos = i + n;
+    return cp;
+}
+
+cph_cp_class_t cph_cp_class(uint32_t cp)
+{
+    if (cp < 0x20u || cp == 0x7Fu || (cp >= 0x80u && cp <= 0x9Fu) || cp == 0x2028u || cp == 0x2029u) {
+        return CPH_CP_SPACE;
+    }
+    if ((cp >= 0x200Bu && cp <= 0x200Fu) || cp == 0x2060u || cp == 0xFEFFu || cp == 0x00ADu || cp == 0x061Cu ||
+        (cp >= 0x202Au && cp <= 0x202Eu) || (cp >= 0x2066u && cp <= 0x2069u)) {
+        return CPH_CP_DROP;
+    }
+    return CPH_CP_KEEP;
+}

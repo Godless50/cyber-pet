@@ -1,17 +1,18 @@
 /*
  * cph_cli - try the CyberPet AI harness (LLM + speech) against real providers from a PC.
  *
- *   cph_cli -c CONFIG ask "текст"
- *   cph_cli -c CONFIG bench --n 100 --prompts prompts.txt
- *   cph_cli -c CONFIG dump-request ["текст"]
+ *   cph_cli -c CONFIG ask "текст" [--stream]
+ *   cph_cli -c CONFIG bench --n 100 --prompts prompts.txt [--stream]
+ *   cph_cli -c CONFIG dump-request ["текст"] [--stream]
  *   cph_cli -c CONFIG stt FILE.wav|FILE.raw
  *   cph_cli -c CONFIG stt-live FILE.wav [--fast]
  *   cph_cli -c CONFIG tts "текст" --out reply.wav
- *   cph_cli -c CONFIG turn FILE.wav --out reply.wav [--live] [--fast]
- *   cph_cli -c CONFIG bench-turn --n N --audio FILE.wav [--live] [--fast]
+ *   cph_cli -c CONFIG turn FILE.wav --out reply.wav [--live] [--fast] [--stream]
+ *   cph_cli -c CONFIG bench-turn --n N --audio FILE.wav [--live] [--fast] [--stream]
  *
  * Links the same portable core as the firmware (components/cp_harness); only the I/O differs
- * (system curl for HTTPS, OpenSSL sockets for the live WebSocket).
+ * (system curl for HTTPS, OpenSSL sockets for the live WebSocket). --stream: the LLM answer is streamed
+ * (SSE) and every sentence is spoken (TTS on a second curl transport) while the LLM stream is open.
  */
 #define _POSIX_C_SOURCE 200809L
 
@@ -35,14 +36,14 @@ static void usage(void)
 {
     fprintf(stderr,
             "usage:\n"
-            "  cph_cli -c CONFIG ask \"TEXT\"\n"
-            "  cph_cli -c CONFIG bench --n N --prompts FILE\n"
-            "  cph_cli -c CONFIG dump-request [\"TEXT\"]\n"
+            "  cph_cli -c CONFIG ask \"TEXT\" [--stream]\n"
+            "  cph_cli -c CONFIG bench --n N --prompts FILE [--stream]\n"
+            "  cph_cli -c CONFIG dump-request [\"TEXT\"] [--stream]\n"
             "  cph_cli -c CONFIG stt FILE.wav|FILE.raw\n"
             "  cph_cli -c CONFIG stt-live FILE.wav [--fast]\n"
             "  cph_cli -c CONFIG tts \"TEXT\" --out FILE.wav\n"
-            "  cph_cli -c CONFIG turn FILE.wav --out FILE.wav [--live] [--fast]\n"
-            "  cph_cli -c CONFIG bench-turn --n N --audio FILE.wav [--live] [--fast]\n"
+            "  cph_cli -c CONFIG turn FILE.wav --out FILE.wav [--live] [--fast] [--stream]\n"
+            "  cph_cli -c CONFIG bench-turn --n N --audio FILE.wav [--live] [--fast] [--stream]\n"
             "API keys are read from the environment variables named by \"key_env\" in CONFIG.\n"
             "Audio: 16-bit PCM WAV (or raw PCM16 LE) at the configured sample rate, mono.\n");
 }
@@ -50,7 +51,9 @@ static void usage(void)
 typedef struct {
     cli_config_t cfg;
     curl_transport_t curl;
+    curl_transport_t curl_tts; /* TTS has its own transport: it runs inside the LLM stream's callback */
     ossl_stream_t ossl;
+    cph_stream_state_t *stream_state;
     cph_harness_t h;
     void *ws;
     cph_result_t res;
@@ -95,7 +98,13 @@ static int app_init(app_t *a, const char *config_path, int need_keys)
         }
     }
     curl_transport_init(&a->curl);
+    curl_transport_init(&a->curl_tts);
     ossl_stream_init(&a->ossl);
+    a->stream_state = (cph_stream_state_t *)calloc(1, sizeof(cph_stream_state_t));
+    if (a->stream_state == NULL) {
+        fprintf(stderr, "out of memory\n");
+        return -1;
+    }
     if (a->cfg.provider_count > 0) {
         cph_harness_config_defaults(&hc);
         hc.providers = a->cfg.providers;
@@ -136,8 +145,8 @@ static int app_init(app_t *a, const char *config_path, int need_keys)
         return -1;
     }
     if (a->cfg.has_tts) {
-        st = cph_tts_init(&a->tts, a->cfg.tts_adapter, &a->cfg.tts, curl_transport_iface(&a->curl), monotonic_clock(),
-                          a->cfg.tts_deadline_ms);
+        st = cph_tts_init(&a->tts, a->cfg.tts_adapter, &a->cfg.tts, curl_transport_iface(&a->curl_tts),
+                          monotonic_clock(), a->cfg.tts_deadline_ms);
         if (st != CPH_OK) {
             fprintf(stderr, "tts config rejected: %s (voice_id set? text limits?)\n", cph_status_name(st));
             return -1;
@@ -156,6 +165,7 @@ static void app_free(app_t *a)
     cph_stt_wipe_secrets(&a->stt);
     cph_tts_wipe_secrets(&a->tts);
     ossl_stream_free(&a->ossl);
+    free(a->stream_state);
     cli_config_free(&a->cfg);
 }
 
@@ -205,6 +215,18 @@ static void print_attempts(const app_t *a)
     }
 }
 
+static void print_stream_attempts(const cph_result_t *r)
+{
+    size_t i;
+    for (i = 0; i < r->attempt_count; i++) {
+        const cph_attempt_t *t = &r->attempts[i];
+        if (t->streamed) {
+            printf("  #%u streamed: first token %u ms, first segment %u ms, %u segment(s)\n", (unsigned)i + 1u,
+                   (unsigned)t->ttft_ms, (unsigned)t->ttfs_ms, (unsigned)t->segments);
+        }
+    }
+}
+
 static void print_reply_fields(const cph_reply_t *r)
 {
     size_t i;
@@ -243,19 +265,60 @@ static int need(bool ok, const char *what)
     return 1;
 }
 
-static int cmd_ask(app_t *a, const char *text)
+typedef struct {
+    uint32_t t0;
+    bool quiet;
+} seg_print_t;
+
+static bool print_segment(void *user, const char *text, size_t len, uint32_t index)
+{
+    seg_print_t *p = (seg_print_t *)user;
+    if (!p->quiet) {
+        printf("  +%5u ms  segment %u: \"%.*s\"\n", (unsigned)(now_ms() - p->t0), (unsigned)index, (int)len, text);
+        fflush(stdout);
+    }
+    return true;
+}
+
+static cph_status_t ask_any(app_t *a, const char *text, bool stream, bool quiet)
+{
+    cph_stream_callbacks_t cb;
+    seg_print_t sp;
+    if (!stream) {
+        return cph_harness_ask(&a->h, &a->cfg.ctx, text, strlen(text), &a->res);
+    }
+    memset(&cb, 0, sizeof(cb));
+    sp.t0 = now_ms();
+    sp.quiet = quiet;
+    cb.on_segment = print_segment;
+    cb.user = &sp;
+    return cph_harness_ask_stream(&a->h, a->stream_state, &a->cfg.ctx, text, strlen(text), &cb, &a->res);
+}
+
+static int cmd_ask(app_t *a, const char *text, bool stream)
 {
     cph_status_t st;
     if (!need(a->harness_ok, "providers")) {
         return 1;
     }
-    st = cph_harness_ask(&a->h, &a->cfg.ctx, text, strlen(text), &a->res);
+    if (stream) {
+        printf("streaming (segments as they are spoken):\n");
+    }
+    st = ask_any(a, text, stream, false);
     if (st != CPH_OK) {
         fprintf(stderr, "ask rejected: %s\n", cph_status_name(st));
         return 1;
     }
     print_reply(a);
+    if (stream) {
+        printf("stream:   %u segment(s), first segment %u ms after the ask started%s%s\n", (unsigned)a->res.segments,
+               (unsigned)a->res.first_segment_ms, a->res.partial ? ", PARTIAL (committed answer failed)" : "",
+               a->res.speech_mismatch ? ", speech mismatch" : "");
+    }
     print_attempts(a);
+    if (stream) {
+        print_stream_attempts(&a->res);
+    }
     return a->res.source == CPH_SRC_LLM ? 0 : 2;
 }
 
@@ -289,14 +352,15 @@ static void print_stats(const char *label, uint32_t *v, size_t n)
            (unsigned)percentile(v, n, 50), (unsigned)percentile(v, n, 95), (unsigned)v[n - 1]);
 }
 
-static int cmd_bench(app_t *a, int n, const char *prompts_path)
+static int cmd_bench(app_t *a, int n, const char *prompts_path, bool stream)
 {
     static char *prompts[PROMPTS_MAX];
     size_t np = 0, i, p;
     FILE *f;
     char line[CPH_USER_TEXT_MAX_BYTES + 2];
-    uint32_t *total, *per[CPH_MAX_PROVIDERS];
-    size_t per_n[CPH_MAX_PROVIDERS] = {0}, total_n = 0;
+    uint32_t *total, *per[CPH_MAX_PROVIDERS], *ttfs, *ttft;
+    size_t per_n[CPH_MAX_PROVIDERS] = {0}, total_n = 0, ttfs_n = 0, ttft_n = 0;
+    unsigned partial = 0, mismatch = 0;
     unsigned first_try_ok = 0, invalid_attempts = 0, attempts_total = 0, repaired = 0, fallback = 0, canned = 0,
              llm = 0, rejected = 0;
     unsigned outcome_count[CPH_OUT_COUNT] = {0};
@@ -329,20 +393,34 @@ static int cmd_bench(app_t *a, int n, const char *prompts_path)
         return 1;
     }
     total = (uint32_t *)calloc((size_t)n, sizeof(uint32_t));
+    ttfs = (uint32_t *)calloc((size_t)n, sizeof(uint32_t));
+    ttft = (uint32_t *)calloc((size_t)n, sizeof(uint32_t));
     for (p = 0; p < CPH_MAX_PROVIDERS; p++) {
         per[p] = (uint32_t *)calloc((size_t)n * 4u, sizeof(uint32_t));
     }
-    printf("bench: %d requests, %u prompts, %u provider(s); every request starts with an empty history\n", n,
-           (unsigned)np, (unsigned)a->cfg.provider_count);
-    for (i = 0; i < (size_t)n && total != NULL; i++) {
+    printf("bench: %d requests, %u prompts, %u provider(s)%s; every request starts with an empty history\n", n,
+           (unsigned)np, (unsigned)a->cfg.provider_count, stream ? ", streaming" : "");
+    for (i = 0; i < (size_t)n && total != NULL && ttfs != NULL && ttft != NULL; i++) {
         const char *text = prompts[i % np];
         size_t k;
         cph_harness_history_clear(&a->h);
-        if (cph_harness_ask(&a->h, &a->cfg.ctx, text, strlen(text), &a->res) != CPH_OK) {
+        if (ask_any(a, text, stream, true) != CPH_OK) {
             rejected++;
             continue;
         }
         total[total_n++] = a->res.total_ms;
+        if (stream) {
+            if (a->res.first_segment_ms > 0) {
+                ttfs[ttfs_n++] = a->res.first_segment_ms;
+            }
+            for (k = 0; k < a->res.attempt_count; k++) {
+                if (a->res.attempts[k].outcome == CPH_OUT_OK && a->res.attempts[k].ttft_ms > 0) {
+                    ttft[ttft_n++] = a->res.attempts[k].ttft_ms;
+                }
+            }
+            partial += a->res.partial;
+            mismatch += a->res.speech_mismatch;
+        }
         for (k = 0; k < a->res.attempt_count; k++) {
             const cph_attempt_t *t = &a->res.attempts[k];
             outcome_count[t->outcome]++;
@@ -379,6 +457,12 @@ static int cmd_bench(app_t *a, int n, const char *prompts_path)
     if (total != NULL) {
         print_stats("total", total, total_n);
     }
+    if (stream && ttfs != NULL && ttft != NULL) {
+        printf("streaming:\n");
+        print_stats("first model token (TTFT)", ttft, ttft_n);
+        print_stats("first speech segment", ttfs, ttfs_n);
+        printf("  partial answers %u, speech mismatches %u\n", partial, mismatch);
+    }
     printf("\nresults:\n");
     printf("  answered by LLM           %u / %d\n", llm, n);
     printf("  valid on first attempt    %u / %d   (spec stage 3 target: 99 / 100)\n", first_try_ok, n);
@@ -403,6 +487,8 @@ static int cmd_bench(app_t *a, int n, const char *prompts_path)
         free(prompts[i]);
     }
     free(total);
+    free(ttfs);
+    free(ttft);
     return 0;
 }
 
@@ -422,12 +508,13 @@ static void print_request(const cph_request_t *rq, bool json_body)
     }
 }
 
-static int cmd_dump(app_t *a, const char *text)
+static int cmd_dump(app_t *a, const char *text, bool stream)
 {
     size_t i;
     for (i = 0; a->harness_ok && i < a->cfg.provider_count; i++) {
         const cph_request_t *rq = NULL;
-        cph_status_t st = cph_harness_build_request(&a->h, i, &a->cfg.ctx, text, strlen(text), &rq);
+        cph_status_t st = stream ? cph_harness_build_stream_request(&a->h, i, &a->cfg.ctx, text, strlen(text), &rq)
+                                 : cph_harness_build_request(&a->h, i, &a->cfg.ctx, text, strlen(text), &rq);
         printf("=== LLM provider %u: %s (%s)\n", (unsigned)i + 1u, a->cfg.providers[i].cfg.name,
                a->cfg.providers[i].adapter->id);
         if (st != CPH_OK) {
@@ -639,8 +726,8 @@ static int cmd_tts(app_t *a, const char *text, const char *out_path)
         printf("error:           %s\n", r->error_message);
     }
     print_speech_attempts("tts", r->attempts, r->attempt_count, a->cfg.tts.models);
-    if (a->curl.last_error[0] != '\0') {
-        printf("  last curl error: %s\n", a->curl.last_error);
+    if (a->curl_tts.last_error[0] != '\0') {
+        printf("  last curl error: %s\n", a->curl_tts.last_error);
     }
     return r->outcome == CPH_OUT_OK ? 0 : 2;
 }
@@ -764,7 +851,8 @@ static int cmd_stt_live(app_t *a, const char *path, bool fast)
 
 static uint8_t *g_keep;
 
-static int run_turn(app_t *a, const audio_file_t *af, const char *out_path, bool live, bool fast, bool quiet)
+static int run_turn(app_t *a, const audio_file_t *af, const char *out_path, bool live, bool fast, bool quiet,
+                    bool stream)
 {
     cph_dialog_t d;
     wav_sink_t w;
@@ -782,6 +870,7 @@ static int run_turn(app_t *a, const audio_file_t *af, const char *out_path, bool
     d.llm = &a->h;
     d.tts = &a->tts;
     d.clock = monotonic_clock();
+    d.stream_state = a->stream_state;
     if (live) {
         cph_live_audio_t la;
         memset(&mic, 0, sizeof(mic));
@@ -803,11 +892,13 @@ static int run_turn(app_t *a, const audio_file_t *af, const char *out_path, bool
         la.max_utterance_ms = 120000;
         la.on_event = print_event;
         la.event_user = &mic;
-        st = cph_dialog_turn_live(&d, &la, &a->cfg.ctx, &sk, r);
+        st = stream ? cph_dialog_turn_live_stream(&d, &la, &a->cfg.ctx, &sk, r)
+                    : cph_dialog_turn_live(&d, &la, &a->cfg.ctx, &sk, r);
     } else {
         cph_mem_audio_t mem;
         cph_audio_source_t src = cph_mem_audio_source(&mem, af->pcm, af->len);
-        st = cph_dialog_turn(&d, &src, 0, &a->cfg.ctx, &sk, r);
+        st = stream ? cph_dialog_turn_stream(&d, &src, 0, &a->cfg.ctx, &sk, r)
+                    : cph_dialog_turn(&d, &src, 0, &a->cfg.ctx, &sk, r);
     }
     wav_close(&w, a->cfg.tts.format);
     if (st != CPH_OK) {
@@ -830,6 +921,10 @@ static int run_turn(app_t *a, const audio_file_t *af, const char *out_path, bool
         }
         printf("STT (end of speech -> transcript)   %6u\n", (unsigned)r->stt_ms);
         printf("LLM chain                           %6u\n", (unsigned)r->llm_ms);
+        if (r->llm_streamed) {
+            printf("LLM first token (TTFT)              %6u\n", (unsigned)r->llm_ttft_ms);
+            printf("LLM first speech segment            %6u\n", (unsigned)r->llm_first_segment_ms);
+        }
         printf("TTS time to first audio byte        %6u\n", (unsigned)r->tts_ttfb_ms);
         printf("END OF SPEECH -> FIRST AUDIO BYTE   %6u   (spec stage 3 target: median <= 2500)\n",
                (unsigned)r->end_to_first_audio_ms);
@@ -838,8 +933,16 @@ static int run_turn(app_t *a, const audio_file_t *af, const char *out_path, bool
             printf("live: %u interim, %u final, %u reconnect(s)\n", (unsigned)r->live_interims, (unsigned)r->live_finals,
                    (unsigned)r->live_reconnects);
         }
+        if (r->llm_streamed) {
+            printf("stream: %u segment(s) synthesised%s%s%s\n", (unsigned)r->tts_segments,
+                   r->llm.partial ? ", PARTIAL answer" : "", r->llm.speech_mismatch ? ", speech mismatch" : "",
+                   r->tts_dead ? ", TTS failed mid-answer" : "");
+        }
         if (r->tts_called) {
             printf("audio: %u bytes -> %s\n", (unsigned)r->tts.audio_bytes, out_path != NULL ? out_path : "(not saved)");
+        }
+        if (a->curl.last_error[0] != '\0' || a->curl_tts.last_error[0] != '\0') {
+            printf("last curl error: %s %s\n", a->curl.last_error, a->curl_tts.last_error);
         }
     }
     return 0;
@@ -851,23 +954,23 @@ static int turn_ready(app_t *a, bool live)
            (!live || need(a->cfg.has_live, "stt_live"));
 }
 
-static int cmd_turn(app_t *a, const char *path, const char *out_path, bool live, bool fast)
+static int cmd_turn(app_t *a, const char *path, const char *out_path, bool live, bool fast, bool stream)
 {
     audio_file_t af;
     int rc;
     if (!turn_ready(a, live) || load_audio(path, a->cfg.stt.format, &af) != 0) {
         return 1;
     }
-    rc = run_turn(a, &af, out_path, live, fast, false);
+    rc = run_turn(a, &af, out_path, live, fast, false, stream);
     free(af.file);
     return rc;
 }
 
-static int cmd_bench_turn(app_t *a, int n, const char *path, bool live, bool fast)
+static int cmd_bench_turn(app_t *a, int n, const char *path, bool live, bool fast, bool stream)
 {
     audio_file_t af;
-    uint32_t *stt, *llm, *ttfb, *e2a;
-    size_t ns = 0, nl = 0, nt = 0, ne = 0;
+    uint32_t *stt, *llm, *ttfb, *e2a, *fseg;
+    size_t ns = 0, nl = 0, nt = 0, ne = 0, nf = 0;
     unsigned canned = 0, live_ok = 0, rest_fb = 0, reconnects = 0;
     int i;
     if (!turn_ready(a, live) || load_audio(path, a->cfg.stt.format, &af) != 0) {
@@ -877,7 +980,9 @@ static int cmd_bench_turn(app_t *a, int n, const char *path, bool live, bool fas
     llm = (uint32_t *)calloc((size_t)n, sizeof(uint32_t));
     ttfb = (uint32_t *)calloc((size_t)n, sizeof(uint32_t));
     e2a = (uint32_t *)calloc((size_t)n, sizeof(uint32_t));
-    if (stt == NULL || llm == NULL || ttfb == NULL || e2a == NULL) {
+    fseg = (uint32_t *)calloc((size_t)n, sizeof(uint32_t));
+    if (stt == NULL || llm == NULL || ttfb == NULL || e2a == NULL || fseg == NULL) {
+        free(fseg);
         free(stt);
         free(llm);
         free(ttfb);
@@ -885,13 +990,16 @@ static int cmd_bench_turn(app_t *a, int n, const char *path, bool live, bool fas
         free(af.file);
         return 1;
     }
-    printf("bench-turn: %d turns with %s (%u ms of audio), %s STT\n", n, path, (unsigned)cph_pcm_ms(a->cfg.stt.format, af.len),
-           live ? "live" : "REST");
+    printf("bench-turn: %d turns with %s (%u ms of audio), %s STT, %s LLM\n", n, path,
+           (unsigned)cph_pcm_ms(a->cfg.stt.format, af.len), live ? "live" : "REST", stream ? "streamed" : "buffered");
     for (i = 0; i < n; i++) {
         cph_dialog_result_t *r = &a->turn;
         cph_harness_history_clear(&a->h);
-        if (run_turn(a, &af, NULL, live, fast, true) != 0) {
+        if (run_turn(a, &af, NULL, live, fast, true, stream) != 0) {
             continue;
+        }
+        if (r->llm_streamed && r->llm_first_segment_ms > 0) {
+            fseg[nf++] = r->llm_first_segment_ms;
         }
         if (r->stt.outcome == CPH_OUT_OK) {
             stt[ns++] = r->stt_ms;
@@ -917,6 +1025,9 @@ static int cmd_bench_turn(app_t *a, int n, const char *path, bool live, bool fas
     printf("\nlatency:\n");
     print_stats("STT", stt, ns);
     print_stats("LLM", llm, nl);
+    if (stream) {
+        print_stats("LLM first speech segment", fseg, nf);
+    }
     print_stats("TTS first byte", ttfb, nt);
     print_stats("end of speech -> audio", e2a, ne);
     printf("  (spec stage 3 target: median end of speech -> first sound <= 2500 ms)\n");
@@ -929,6 +1040,7 @@ static int cmd_bench_turn(app_t *a, int n, const char *path, bool live, bool fas
     free(llm);
     free(ttfb);
     free(e2a);
+    free(fseg);
     free(af.file);
     return 0;
 }
@@ -937,7 +1049,7 @@ int main(int argc, char **argv)
 {
     app_t *app = &g_app;
     const char *config = NULL, *cmd, *out = NULL, *audio = NULL, *prompts = NULL, *positional = NULL;
-    bool live = false, fast = false;
+    bool live = false, fast = false, stream = false;
     int i = 1, rc, n = 0;
     while (i < argc && argv[i][0] == '-') {
         if ((strcmp(argv[i], "-c") == 0 || strcmp(argv[i], "--config") == 0) && i + 1 < argc) {
@@ -966,6 +1078,8 @@ int main(int argc, char **argv)
             live = true;
         } else if (strcmp(argv[i], "--fast") == 0) {
             fast = true;
+        } else if (strcmp(argv[i], "--stream") == 0) {
+            stream = true;
         } else if (positional == NULL && (argv[i][0] != '-' || argv[i][1] == '\0')) {
             positional = argv[i];
         } else {
@@ -983,11 +1097,11 @@ int main(int argc, char **argv)
         return 1;
     }
     if (strcmp(cmd, "ask") == 0 && positional != NULL) {
-        rc = cmd_ask(app, positional);
+        rc = cmd_ask(app, positional, stream);
     } else if (strcmp(cmd, "bench") == 0 && n > 0 && n <= BENCH_MAX_N && prompts != NULL) {
-        rc = cmd_bench(app, n, prompts);
+        rc = cmd_bench(app, n, prompts, stream);
     } else if (strcmp(cmd, "dump-request") == 0) {
-        rc = cmd_dump(app, positional != NULL ? positional : "Привет! Как дела?");
+        rc = cmd_dump(app, positional != NULL ? positional : "Привет! Как дела?", stream);
     } else if (strcmp(cmd, "stt") == 0 && positional != NULL) {
         rc = cmd_stt(app, positional);
     } else if (strcmp(cmd, "stt-live") == 0 && positional != NULL) {
@@ -995,9 +1109,9 @@ int main(int argc, char **argv)
     } else if (strcmp(cmd, "tts") == 0 && positional != NULL) {
         rc = cmd_tts(app, positional, out);
     } else if (strcmp(cmd, "turn") == 0 && positional != NULL) {
-        rc = cmd_turn(app, positional, out, live, fast);
+        rc = cmd_turn(app, positional, out, live, fast, stream);
     } else if (strcmp(cmd, "bench-turn") == 0 && n > 0 && n <= BENCH_MAX_N && audio != NULL) {
-        rc = cmd_bench_turn(app, n, audio, live, fast);
+        rc = cmd_bench_turn(app, n, audio, live, fast, stream);
     } else {
         usage();
         rc = 64;

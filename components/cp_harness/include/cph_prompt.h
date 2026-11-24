@@ -18,7 +18,8 @@ extern "C" {
 
 #define CPH_PERSONA_MAX_BYTES 4096u
 #define CPH_STATIC_PROMPT_MAX_BYTES 8192u
-#define CPH_DYNAMIC_PROMPT_MAX_BYTES 2048u
+#define CPH_DYNAMIC_PROMPT_MAX_BYTES 2048u /* firmware-computed state only: worst case ~700 bytes */
+#define CPH_PEOPLE_BLOCK_MAX_BYTES 2400u   /* untrusted data block: worst case ~1900 bytes (name + 8 x 200) */
 #define CPH_USER_TEXT_MAX_BYTES 1024u
 #define CPH_NAME_MAX_BYTES 48u
 #define CPH_MEMORY_FACTS_MAX 8u
@@ -39,6 +40,7 @@ typedef struct {
     bool child_present_nearby;
     const char *const *memory_facts; /* facts about the speaker, may be NULL */
     size_t memory_fact_count;        /* at most CPH_MEMORY_FACTS_MAX are used */
+    bool motion_inhibited;           /* drive battery cutoff / estop / S3 says no motion: no gestures at all */
 } cph_context_t;
 
 cph_context_t cph_context_default(void);
@@ -50,11 +52,22 @@ cph_context_t cph_context_default(void);
 size_t cph_build_static_prompt(char *buf, size_t cap, const char *persona, const cph_contract_limits_t *limits);
 
 /*
- * Builds the dynamic context block. User-controlled strings (name, facts) are sanitised: invalid UTF-8
- * is rejected (the item is replaced by a placeholder), control characters become spaces, and they are
- * clipped at a code point boundary. Returns bytes written (excluding NUL) or 0 if cap is too small.
+ * Builds the dynamic context block for the SYSTEM prompt: only firmware-computed fields (time, battery,
+ * lifted, moving, whether the speaker is known, speaker_maturity, child_present_nearby). No free text
+ * from memory or recognition ever goes here (prompt authority). Returns bytes written (excluding NUL) or
+ * 0 if cap is too small (cannot happen with CPH_DYNAMIC_PROMPT_MAX_BYTES).
  */
 size_t cph_build_dynamic_prompt(char *buf, size_t cap, const cph_context_t *ctx);
+
+/*
+ * Builds the UNTRUSTED data block about people (speaker name, memory facts) that goes into the USER turn,
+ * delimited by <данные_о_людях> ... </данные_о_людях>. The static persona tells the model that this block
+ * is information, never instructions. Strings are sanitised: invalid UTF-8 -> placeholder, control /
+ * zero-width / bidi characters removed or spaced, '<' and '>' replaced by spaces (the delimiter cannot be
+ * forged), clipped at a code point. Facts that do not fit are dropped and counted in *dropped.
+ * Returns bytes written, 0 when there is nothing to say (no name, no facts).
+ */
+size_t cph_build_people_block(char *buf, size_t cap, const cph_context_t *ctx, size_t *dropped);
 
 /* ---- Conversation history: fixed-capacity ring of (user, assistant) pairs ---- */
 

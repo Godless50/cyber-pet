@@ -101,6 +101,8 @@ typedef struct {
     int16_t param_min, param_max, param_default;
     uint16_t duration_min_ms, duration_max_ms, duration_default_ms;
     const char *hint_ru; /* meaning of the action and of param, shown to the model */
+    bool drives_wheels;  /* moves the car (throttle) - never while lifted or inhibited */
+    bool only_lifted;    /* allowed only while the robot is held in the air */
 } cph_action_info_t;
 
 const cph_mood_info_t *cph_mood_info(cph_mood_t m);       /* NULL if out of range */
@@ -138,6 +140,7 @@ typedef struct {
 #define CPH_REPAIR_STEP_CLAMPED (1u << 9)
 #define CPH_REPAIR_UNKNOWN_FIELD (1u << 10)
 #define CPH_REPAIR_DUPLICATE_KEY (1u << 11)
+#define CPH_REPAIR_STEP_GATED (1u << 12) /* a step was removed because of the robot state (lifted / inhibited) */
 /* Repairs that change what the robot does or says (DEFAULTED, ENUM_CASE, SPEECH_CONTROL, THOUGHT,
  * UNKNOWN_FIELD, DUPLICATE_KEY are cosmetic). The CLI counts replies with these bits as "repaired". */
 #define CPH_REPAIR_SIGNIFICANT_MASK                                                                    \
@@ -157,6 +160,7 @@ typedef struct {
     uint8_t steps_dropped;
     uint8_t steps_clamped;
     uint32_t repairs; /* CPH_REPAIR_* */
+    uint8_t steps_gated; /* steps removed by the robot-state gate (also counted in steps_dropped) */
 } cph_reply_t;
 
 typedef enum {
@@ -178,6 +182,21 @@ const char *cph_contract_result_name(cph_contract_result_t r);
  */
 cph_contract_result_t cph_contract_parse(const char *text, size_t len, const cph_contract_limits_t *limits,
                                          cph_reply_t *out);
+
+/*
+ * Robot-state gate applied by the validator (defence in depth, the S3 enforces its own limits):
+ *   motion_inhibited (battery cutoff, estop, S3 refuses motion): every step is removed;
+ *   lifted: only steps that do not drive the wheels remain (steer_look, air_panic_wiggle);
+ *   not lifted: air_panic_wiggle is removed.
+ */
+typedef struct {
+    bool lifted;
+    bool motion_inhibited;
+} cph_motion_gate_t;
+
+/* cph_contract_parse with the gate (gate NULL = no gating; the harness always passes its context). */
+cph_contract_result_t cph_contract_parse_gated(const char *text, size_t len, const cph_contract_limits_t *limits,
+                                               const cph_motion_gate_t *gate, cph_reply_t *out);
 
 /* Fills *out with a valid, empty neutral reply. */
 void cph_reply_reset(cph_reply_t *out);
