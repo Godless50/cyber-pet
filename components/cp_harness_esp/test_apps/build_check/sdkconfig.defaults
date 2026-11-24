@@ -1,0 +1,7 @@
+# Certificate bundle (default in IDF 5.5, stated explicitly: the transport relies on it).
+CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=y
+CONFIG_MBEDTLS_CERTIFICATE_BUNDLE_DEFAULT_FULL=y
+CONFIG_ESP_HTTP_CLIENT_ENABLE_HTTPS=y
+# The harness task needs a few KB of stack (cph_result_t lives in static memory in this app).
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
+CONFIG_COMPILER_OPTIMIZATION_SIZE=y

@@ -1,0 +1,49 @@
+{
+  "_comment": "Claude Haiku 5.5 as primary, DeepSeek (OpenAI-compatible) as fallback (ADR-012). Keys come from ANTHROPIC_API_KEY / DEEPSEEK_API_KEY.",
+  "total_deadline_ms": 8000,
+  "min_attempt_ms": 700,
+  "breaker_threshold": 3,
+  "breaker_cooldown_ms": 30000,
+  "providers": [
+    {
+      "name": "claude",
+      "adapter": "anthropic",
+      "base_url": "https://api.anthropic.com",
+      "model": "claude-haiku-5-5",
+      "key_env": "ANTHROPIC_API_KEY",
+      "timeout_ms": 4500,
+      "max_attempts": 2,
+      "max_tokens": 2048,
+      "anthropic": {
+        "api_version": "2026-10-21",
+        "effort": "low",
+        "thinking": "omit",
+        "cache": "5m",
+        "structured_output": true
+      }
+    },
+    {
+      "name": "deepseek",
+      "adapter": "openai_compat",
+      "_comment": "model id and JSON-mode behaviour of DeepSeek are [НЕ ПРОВЕРЕНО] - check api-docs.deepseek.com",
+      "base_url": "https://api.deepseek.com",
+      "model": "deepseek-flash",
+      "key_env": "DEEPSEEK_API_KEY",
+      "timeout_ms": 4500,
+      "max_attempts": 2,
+      "max_tokens": 1024,
+      "openai": { "response_format": "json_object", "max_tokens_field": "max_tokens" }
+    }
+  ],
+  "context": {
+    "battery_pct": 80,
+    "hour": 18,
+    "minute": 30,
+    "lifted": false,
+    "moving": false,
+    "speaker_name": "Маша",
+    "speaker_maturity": 0.3,
+    "child_present_nearby": true,
+    "memory_facts": ["любит динозавров", "у неё есть кот Барсик"]
+  }
+}
