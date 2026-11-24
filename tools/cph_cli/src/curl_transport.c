@@ -85,7 +85,7 @@ static void cb_str(cfgbuf_t *b, const char *s)
     cb_put(b, s, strlen(s));
 }
 
-/* Appends a double-quoted curl config string; returns 0 if the value contains CR/LF/NUL issues. */
+/* Appends a double-quoted curl config string; returns 0 if the value contains CR/LF. */
 static int cb_quoted(cfgbuf_t *b, const char *s)
 {
     cb_put(b, "\"", 1);
@@ -150,52 +150,122 @@ static cph_transport_err_t map_exit(int code)
     }
 }
 
-static void read_file(const char *path, char *buf, size_t cap, size_t *len, bool *truncated)
+static void read_small_file(const char *path, char *buf, size_t cap)
 {
     FILE *f = fopen(path, "rb");
-    size_t n = 0;
-    *len = 0;
-    *truncated = false;
+    size_t n;
     buf[0] = '\0';
     if (f == NULL) {
         return;
     }
     n = fread(buf, 1, cap - 1, f);
     buf[n] = '\0';
-    *len = n;
-    if (fgetc(f) != EOF) {
-        *truncated = true;
+    while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r')) {
+        buf[--n] = '\0';
     }
     fclose(f);
 }
 
-/* Last Retry-After in the dumped headers (the final response block). */
-static uint32_t retry_after_from(const char *path)
+/*
+ * Response parser for curl's stdout: header block(s) (dump-header "-") followed by the body.
+ * 1xx blocks are skipped; the first final status block is parsed for the status and Retry-After.
+ */
+typedef struct {
+    char hdr[16384];
+    size_t hlen;
+    bool in_body;
+    cph_http_response_t *resp;
+    bool aborted;
+} outparse_t;
+
+static void parse_header_block(outparse_t *o, size_t block_len)
 {
-    FILE *f = fopen(path, "rb");
-    char line[512];
-    uint32_t v = 0;
-    if (f == NULL) {
-        return 0;
-    }
-    while (fgets(line, sizeof(line), f) != NULL) {
-        if (strncmp(line, "HTTP/", 5) == 0) {
-            v = 0; /* new response block */
-        } else if (strncasecmp(line, "retry-after:", 12) == 0) {
-            const char *p = line + 12;
-            v = cph_parse_retry_after_ms(p, strlen(p));
+    char *line = o->hdr, *end = o->hdr + block_len;
+    int status = 0;
+    if (strncmp(line, "HTTP/", 5) == 0) {
+        char *sp = strchr(line, ' ');
+        if (sp != NULL && sp < end) {
+            status = atoi(sp + 1);
         }
     }
-    fclose(f);
-    return v;
+    o->resp->http_status = status;
+    while (line < end) {
+        char *eol = strstr(line, "\r\n");
+        if (eol == NULL || eol >= end) {
+            break;
+        }
+        if (strncasecmp(line, "retry-after:", 12) == 0) {
+            o->resp->retry_after_ms = cph_parse_retry_after_ms(line + 12, (size_t)(eol - line - 12));
+        }
+        line = eol + 2;
+    }
+}
+
+static void body_bytes(outparse_t *o, const char *d, size_t n)
+{
+    cph_http_response_t *r = o->resp;
+    if (n == 0 || o->aborted) {
+        return;
+    }
+    if (r->on_chunk != NULL && r->http_status >= 200 && r->http_status <= 299) {
+        if (!r->on_chunk(r->chunk_user, d, n)) {
+            o->aborted = true;
+            return;
+        }
+        r->body_len += n;
+        return;
+    }
+    {
+        size_t room = r->body_cap - 1 - r->body_len, m = n < room ? n : room;
+        if (m < n) {
+            r->truncated = true;
+        }
+        memcpy(r->body + r->body_len, d, m);
+        r->body_len += m;
+        r->body[r->body_len] = '\0';
+    }
+}
+
+static void out_feed(outparse_t *o, const char *d, size_t n)
+{
+    while (n > 0 && !o->in_body) {
+        char *term;
+        size_t take = n < sizeof(o->hdr) - 1 - o->hlen ? n : sizeof(o->hdr) - 1 - o->hlen;
+        if (take == 0) { /* absurd header size: treat the rest as body */
+            o->in_body = true;
+            break;
+        }
+        memcpy(o->hdr + o->hlen, d, take);
+        o->hlen += take;
+        o->hdr[o->hlen] = '\0';
+        d += take;
+        n -= take;
+        term = strstr(o->hdr, "\r\n\r\n");
+        if (term != NULL) {
+            size_t block = (size_t)(term - o->hdr) + 4;
+            size_t rest = o->hlen - block;
+            parse_header_block(o, block);
+            if (o->resp->http_status >= 100 && o->resp->http_status < 200) {
+                memmove(o->hdr, o->hdr + block, rest);
+                o->hlen = rest;
+                o->hdr[o->hlen] = '\0';
+                continue;
+            }
+            o->in_body = true;
+            body_bytes(o, o->hdr + block, rest);
+            o->hlen = 0;
+        }
+    }
+    if (n > 0 && o->in_body) {
+        body_bytes(o, d, n);
+    }
 }
 
 static cph_transport_err_t curl_post(void *ctx, const cph_http_request_t *req, cph_http_response_t *resp)
 {
     curl_transport_t *t = (curl_transport_t *)ctx;
-    char dir[512], body_path[600], resp_path[600], hdr_path[600], err_path[600];
-    char status_txt[16];
-    size_t status_len = 0, i;
+    char dir[512], body_path[600], err_path[600];
+    size_t i;
     cfgbuf_t cfg;
     int in_pipe[2] = {-1, -1}, out_pipe[2] = {-1, -1};
     int fd, wstatus = 0, killed = 0;
@@ -203,6 +273,7 @@ static cph_transport_err_t curl_post(void *ctx, const cph_http_request_t *req, c
     uint32_t t0 = mono_now(NULL);
     uint32_t hard_ms = req->timeout_ms + 2000u;
     char maxtime[32];
+    static outparse_t op; /* single-threaded CLI */
 
     memset(&cfg, 0, sizeof(cfg));
     resp->http_status = 0;
@@ -211,21 +282,36 @@ static cph_transport_err_t curl_post(void *ctx, const cph_http_request_t *req, c
     resp->retry_after_ms = 0;
     resp->body[0] = '\0';
     t->last_error[0] = '\0';
+    memset(&op, 0, sizeof(op));
+    op.resp = resp;
 
     if (snprintf(dir, sizeof(dir), "%s/cph_cli.XXXXXX", t->tmp_dir) >= (int)sizeof(dir) || mkdtemp(dir) == NULL) {
         resp->err = CPH_TR_IO;
         snprintf(t->last_error, sizeof(t->last_error), "mkdtemp failed: %s", strerror(errno));
         return resp->err;
     }
-    snprintf(body_path, sizeof(body_path), "%s/body.json", dir);
-    snprintf(resp_path, sizeof(resp_path), "%s/resp", dir);
-    snprintf(hdr_path, sizeof(hdr_path), "%s/hdr", dir);
+    snprintf(body_path, sizeof(body_path), "%s/body", dir);
     snprintf(err_path, sizeof(err_path), "%s/err", dir);
     fd = open(body_path, O_WRONLY | O_CREAT | O_EXCL, 0600);
-    if (fd < 0 || !write_all(fd, req->body, req->body_len)) {
-        if (fd >= 0) {
-            close(fd);
+    if (fd < 0) {
+        resp->err = CPH_TR_IO;
+        goto cleanup;
+    }
+    if (req->body_read != NULL) {
+        size_t got = 0;
+        char tmp[8192];
+        while (got < req->body_len) {
+            size_t want = req->body_len - got < sizeof(tmp) ? req->body_len - got : sizeof(tmp);
+            size_t n = req->body_read(req->body_user, tmp, want);
+            if (n == 0 || n > want || !write_all(fd, tmp, n)) {
+                close(fd);
+                resp->err = CPH_TR_IO;
+                goto cleanup;
+            }
+            got += n;
         }
+    } else if (!write_all(fd, req->body, req->body_len)) {
+        close(fd);
         resp->err = CPH_TR_IO;
         goto cleanup;
     }
@@ -244,6 +330,7 @@ static cph_transport_err_t curl_post(void *ctx, const cph_http_request_t *req, c
         snprintf(at, sizeof(at), "@%s", body_path);
         (void)cb_quoted(&cfg, at);
     }
+    cb_str(&cfg, "\nheader = \"Expect:\"");
     for (i = 0; i < req->header_count; i++) {
         char *h;
         size_t hl = strlen(req->headers[i].name) + strlen(req->headers[i].value) + 3;
@@ -266,11 +353,8 @@ static cph_transport_err_t curl_post(void *ctx, const cph_http_request_t *req, c
     snprintf(maxtime, sizeof(maxtime), "%u.%03u", (unsigned)(req->timeout_ms / 1000u), (unsigned)(req->timeout_ms % 1000u));
     cb_str(&cfg, "\nmax-time = ");
     (void)cb_quoted(&cfg, maxtime);
-    cb_str(&cfg, "\noutput = ");
-    (void)cb_quoted(&cfg, resp_path);
-    cb_str(&cfg, "\ndump-header = ");
-    (void)cb_quoted(&cfg, hdr_path);
-    cb_str(&cfg, "\nsilent\nshow-error\nwrite-out = \"%{http_code}\"\n");
+    /* headers and body both on stdout, in that order; no buffering so audio streams through */
+    cb_str(&cfg, "\noutput = \"-\"\ndump-header = \"-\"\nsuppress-connect-headers\nno-buffer\nsilent\nshow-error\n");
     if (cfg.oom) {
         resp->err = CPH_TR_NO_MEM;
         goto cleanup;
@@ -308,7 +392,6 @@ static cph_transport_err_t curl_post(void *ctx, const cph_http_request_t *req, c
     close(out_pipe[1]);
     out_pipe[1] = -1;
     {
-        /* curl reads the whole config before starting; a write error means curl died early */
         struct sigaction sa, old;
         memset(&sa, 0, sizeof(sa));
         sa.sa_handler = SIG_IGN;
@@ -337,25 +420,27 @@ static cph_transport_err_t curl_post(void *ctx, const cph_http_request_t *req, c
             continue;
         }
         if (pr <= 0) {
-            continue; /* timeout handled at the top */
+            continue;
         }
         {
-            char tmp[64];
+            char tmp[4096];
             ssize_t n = read(out_pipe[0], tmp, sizeof(tmp));
             if (n <= 0) {
                 break;
             }
-            if (status_len + (size_t)n < sizeof(status_txt)) {
-                memcpy(status_txt + status_len, tmp, (size_t)n);
-                status_len += (size_t)n;
+            out_feed(&op, tmp, (size_t)n);
+            if (op.aborted) {
+                kill(pid, SIGKILL);
+                break;
             }
         }
     }
     while (waitpid(pid, &wstatus, 0) < 0 && errno == EINTR) {
     }
-    status_txt[status_len] = '\0';
     resp->elapsed_ms = mono_now(NULL) - t0;
-    if (killed) {
+    if (op.aborted) {
+        resp->err = CPH_TR_ABORTED;
+    } else if (killed) {
         resp->err = CPH_TR_TIMEOUT;
     } else if (!WIFEXITED(wstatus)) {
         resp->err = CPH_TR_IO;
@@ -365,19 +450,12 @@ static cph_transport_err_t curl_post(void *ctx, const cph_http_request_t *req, c
     } else {
         resp->err = map_exit(WEXITSTATUS(wstatus));
     }
-    if (resp->err == CPH_TR_OK) {
-        resp->http_status = atoi(status_txt);
-        read_file(resp_path, resp->body, resp->body_cap, &resp->body_len, &resp->truncated);
-        resp->retry_after_ms = retry_after_from(hdr_path);
-    } else {
-        bool tr;
-        size_t el;
-        if (t->last_error[0] == '\0') {
-            read_file(err_path, t->last_error, sizeof(t->last_error), &el, &tr);
-            while (el > 0 && (t->last_error[el - 1] == '\n' || t->last_error[el - 1] == '\r')) {
-                t->last_error[--el] = '\0';
-            }
-        }
+    if (resp->err == CPH_TR_OK && !op.in_body && op.hlen > 0) {
+        /* headers without the blank line (should not happen): parse what we have */
+        parse_header_block(&op, op.hlen);
+    }
+    if (resp->err != CPH_TR_OK && t->last_error[0] == '\0') {
+        read_small_file(err_path, t->last_error, sizeof(t->last_error));
     }
 
 cleanup:
@@ -395,8 +473,6 @@ cleanup:
         close(out_pipe[1]);
     }
     unlink(body_path);
-    unlink(resp_path);
-    unlink(hdr_path);
     unlink(err_path);
     rmdir(dir);
     return resp->err;

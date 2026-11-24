@@ -128,7 +128,7 @@ static esp_err_t on_event(esp_http_client_event_t *evt)
         }
         break;
     case HTTP_EVENT_ON_DATA:
-        if (evt->data != NULL && evt->data_len > 0) {
+        if (!t->manual && evt->data != NULL && evt->data_len > 0) {
             size_t room = r->body_cap - 1u - r->body_len;
             size_t n = (size_t)evt->data_len;
             t->got_data = true;
@@ -267,6 +267,120 @@ static esp_err_t perform_once(cph_esp_conn_t *c, const cph_http_request_t *req, 
     return err;
 }
 
+/* Streamed request on connection c (low-level API). Always drops the connection afterwards. */
+static cph_transport_err_t streamed(cph_esp_transport_t *t, cph_esp_conn_t *c, const cph_http_request_t *req,
+                                    cph_http_response_t *resp, int64_t t0)
+{
+    esp_err_t err;
+    size_t i, sent = 0;
+    int64_t clen;
+    cph_transport_err_t res = CPH_TR_OK;
+    int timeout_ms = (int)req->timeout_ms;
+    if (req->body_len > (size_t)INT32_MAX) {
+        return CPH_TR_BAD_ARG;
+    }
+    t->manual = true;
+    t->resp = resp;
+    err = esp_http_client_set_url(c->handle, req->url);
+    if (err == ESP_OK) {
+        err = esp_http_client_set_method(c->handle, HTTP_METHOD_POST);
+    }
+    if (err == ESP_OK) {
+        err = esp_http_client_set_timeout_ms(c->handle, timeout_ms);
+    }
+    for (i = 0; err == ESP_OK && i < req->header_count; i++) {
+        err = esp_http_client_set_header(c->handle, req->headers[i].name, req->headers[i].value);
+    }
+    if (err == ESP_OK) {
+        err = esp_http_client_open(c->handle, (int)req->body_len);
+    }
+    if (err != ESP_OK) {
+        res = map_error(c->handle, err);
+        goto done;
+    }
+    while (sent < req->body_len) {
+        size_t n = req->body_len - sent;
+        const char *p;
+        int w;
+        if (n > sizeof(t->io)) {
+            n = sizeof(t->io);
+        }
+        if (req->body_read != NULL) {
+            n = req->body_read(req->body_user, t->io, n);
+            if (n == 0 || n > sizeof(t->io)) {
+                res = CPH_TR_IO;
+                goto done;
+            }
+            p = t->io;
+        } else {
+            p = req->body + sent;
+        }
+        w = esp_http_client_write(c->handle, p, (int)n);
+        if (w != (int)n) {
+            res = CPH_TR_IO;
+            goto done;
+        }
+        sent += n;
+        if ((esp_timer_get_time() - t0) / 1000 > (int64_t)req->timeout_ms) {
+            res = CPH_TR_TIMEOUT;
+            goto done;
+        }
+    }
+    clen = esp_http_client_fetch_headers(c->handle);
+    if (clen == -ESP_ERR_HTTP_EAGAIN) {
+        res = CPH_TR_TIMEOUT;
+        goto done;
+    }
+    if (clen < 0) {
+        res = CPH_TR_IO;
+        goto done;
+    }
+    resp->http_status = esp_http_client_get_status_code(c->handle);
+    for (;;) {
+        int n = esp_http_client_read(c->handle, t->io, (int)sizeof(t->io));
+        bool ok2xx = resp->http_status >= 200 && resp->http_status <= 299;
+        if ((esp_timer_get_time() - t0) / 1000 > (int64_t)req->timeout_ms) {
+            res = CPH_TR_TIMEOUT;
+            break;
+        }
+        if (n == -ESP_ERR_HTTP_EAGAIN) {
+            continue;
+        }
+        if (n < 0) {
+            res = CPH_TR_IO;
+            break;
+        }
+        if (n == 0) {
+            if (!esp_http_client_is_complete_data_received(c->handle)) {
+                res = CPH_TR_IO; /* connection ended early */
+            }
+            break;
+        }
+        if (ok2xx && resp->on_chunk != NULL) {
+            if (!resp->on_chunk(resp->chunk_user, t->io, (size_t)n)) {
+                res = CPH_TR_ABORTED;
+                break;
+            }
+            resp->body_len += (size_t)n;
+        } else {
+            size_t room = resp->body_cap - 1u - resp->body_len, m = (size_t)n;
+            if (m > room) {
+                m = room;
+                resp->truncated = true;
+            }
+            memcpy(resp->body + resp->body_len, t->io, m);
+            resp->body_len += m;
+            resp->body[resp->body_len] = '\0';
+        }
+    }
+done:
+    delete_headers(c->handle, req);
+    t->manual = false;
+    t->resp = NULL;
+    conn_drop(c);
+    return res;
+}
+
 static cph_transport_err_t esp_post(void *ctx, const cph_http_request_t *req, cph_http_response_t *resp)
 {
     cph_esp_transport_t *t = (cph_esp_transport_t *)ctx;
@@ -286,7 +400,7 @@ static cph_transport_err_t esp_post(void *ctx, const cph_http_request_t *req, cp
         return resp->err;
     }
     resp->body[0] = '\0';
-    if (t == NULL || req == NULL || req->url == NULL || req->body == NULL || req->timeout_ms == 0 ||
+    if (t == NULL || req == NULL || req->url == NULL || (req->body == NULL && req->body_read == NULL) || req->timeout_ms == 0 ||
         req->timeout_ms > (uint32_t)INT32_MAX || !host_key(req->url, key, sizeof(key))) {
         resp->err = CPH_TR_BAD_ARG;
         return resp->err;
@@ -298,6 +412,20 @@ static cph_transport_err_t esp_post(void *ctx, const cph_http_request_t *req, cp
         }
     }
 
+    if (req->body_read != NULL || resp->on_chunk != NULL) {
+        c = conn_for(t, key);
+        if (c->handle == NULL && conn_open(t, c, key, req->url, (int)req->timeout_ms) != ESP_OK) {
+            resp->err = CPH_TR_NO_MEM;
+            return resp->err;
+        }
+        c->last_used = ++t->tick;
+        resp->err = streamed(t, c, req, resp, t0);
+        resp->elapsed_ms = (uint32_t)((esp_timer_get_time() - t0) / 1000);
+        if (resp->err != CPH_TR_OK && resp->err != CPH_TR_ABORTED) {
+            ESP_LOGW(TAG, "streamed request failed (%s)", cph_transport_err_name(resp->err));
+        }
+        return resp->err;
+    }
     for (attempt = 0; attempt < 2; attempt++) {
         int64_t spent_ms = (esp_timer_get_time() - t0) / 1000;
         int remaining = (int)req->timeout_ms - (int)spent_ms;

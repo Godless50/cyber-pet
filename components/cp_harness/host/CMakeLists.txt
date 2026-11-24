@@ -34,7 +34,13 @@ add_library(cp_harness_host STATIC
     ${CPH_DIR}/src/cph_provider.c
     ${CPH_DIR}/src/cph_adapter_anthropic.c
     ${CPH_DIR}/src/cph_adapter_openai.c
-    ${CPH_DIR}/src/cph_harness.c)
+    ${CPH_DIR}/src/cph_harness.c
+    ${CPH_DIR}/src/cph_audio.c
+    ${CPH_DIR}/src/cph_stt.c
+    ${CPH_DIR}/src/cph_tts.c
+    ${CPH_DIR}/src/cph_ws.c
+    ${CPH_DIR}/src/cph_stt_stream.c
+    ${CPH_DIR}/src/cph_dialog.c)
 target_include_directories(cp_harness_host PUBLIC ${CPH_DIR}/include PRIVATE ${CPH_DIR}/src ${CP_PROTO_INC})
 target_compile_options(cp_harness_host PRIVATE ${CPH_WARN} ${CPH_SAN})
 target_link_libraries(cp_harness_host PUBLIC cph_cjson)
@@ -43,11 +49,11 @@ target_link_options(cp_harness_host PUBLIC ${CPH_SAN})
 option(CPH_BUILD_TESTS "Build the host tests" ON)
 if(CPH_BUILD_TESTS)
     enable_testing()
-    add_library(cph_test_support STATIC fake_transport.c heap_meter.c)
+    add_library(cph_test_support STATIC fake_transport.c fake_stream.c heap_meter.c)
     target_include_directories(cph_test_support PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${CPH_DIR}/src ${CP_PROTO_INC})
     target_compile_options(cph_test_support PRIVATE ${CPH_WARN} ${CPH_SAN})
     target_link_libraries(cph_test_support PUBLIC cp_harness_host)
-    foreach(t test_utf8 test_contract test_prompt test_adapters test_harness test_fuzz)
+    foreach(t test_utf8 test_contract test_prompt test_adapters test_harness test_fuzz test_ws test_speech)
         add_executable(${t} ${t}.c)
         target_compile_options(${t} PRIVATE ${CPH_WARN} ${CPH_SAN})
         target_link_libraries(${t} PRIVATE cph_test_support)

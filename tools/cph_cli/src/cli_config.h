@@ -9,6 +9,9 @@
 #include <stddef.h>
 
 #include "cph_harness.h"
+#include "cph_stt.h"
+#include "cph_stt_stream.h"
+#include "cph_tts.h"
 
 typedef struct {
     cph_provider_t providers[CPH_MAX_PROVIDERS];
@@ -25,6 +28,18 @@ typedef struct {
     char *persona; /* NULL = default */
     cph_context_t ctx;
     const char *facts[CPH_MEMORY_FACTS_MAX];
+    /* speech (optional sections "stt", "stt_live", "tts") */
+    bool has_stt, has_live, has_tts;
+    const cph_stt_adapter_t *stt_adapter;
+    cph_stt_cfg_t stt;
+    uint32_t stt_deadline_ms;
+    cph_stt_stream_cfg_t live;
+    const cph_tts_adapter_t *tts_adapter;
+    cph_tts_cfg_t tts;
+    uint32_t tts_deadline_ms;
+    char *extra_tts_body;
+    char *speech_keys[3]; /* stt, live, tts (heap, wiped) */
+    const char *speech_key_env[3];
     void *root; /* cJSON DOM; all config strings point into it */
 } cli_config_t;
 

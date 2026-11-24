@@ -30,6 +30,7 @@ const char *cph_transport_err_name(cph_transport_err_t e)
     case CPH_TR_IO: return "io";
     case CPH_TR_NO_MEM: return "no_mem";
     case CPH_TR_BAD_ARG: return "bad_arg";
+    case CPH_TR_ABORTED: return "aborted";
     }
     return "unknown";
 }

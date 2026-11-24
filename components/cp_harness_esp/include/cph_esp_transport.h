@@ -26,6 +26,12 @@
  * key's bytes may remain in freed heap until reused (accepted risk, ADR-017: the key is in flash
  * anyway). Header values are never logged by this component.
  *
+ * Streamed requests (req->body_read or resp->on_chunk set, used by STT uploads and TTS audio) go
+ * through esp_http_client_open / write / fetch_headers / read on the same cached handle and the
+ * connection is closed afterwards (no reuse: the low-level API leaves the handle in a state that
+ * esp_http_client_perform would not reset). Here the timeout IS a hard wall-clock limit: it is checked
+ * between reads.
+ *
  * Not thread-safe: one transport instance per harness task.
  */
 #ifndef CPH_ESP_TRANSPORT_H
@@ -66,6 +72,8 @@ typedef struct {
     /* per-call state shared with the event handler */
     cph_http_response_t *resp;
     bool got_data;
+    bool manual;   /* streamed request in progress: body bytes are read by esp_post, not the event handler */
+    char io[1024]; /* streamed request / response pieces */
 } cph_esp_transport_t;
 
 void cph_esp_transport_config_defaults(cph_esp_transport_config_t *cfg);

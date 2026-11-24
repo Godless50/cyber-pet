@@ -15,7 +15,10 @@ LLM напрямую по HTTPS (без своего сервера, ADR-011) �
 Любая неподтверждённая особенность провайдера задаётся опциями (`extra_headers`, `extra_body_json`, имя
 заголовка авторизации и его префикс, режим `response_format`, имя поля лимита токенов, путь).
 
-STT и TTS сюда не входят (ADR-019 открыт): вход — текст, выход — `cph_result_t`.
+Речь (ADR-019 решён: STT — Deepgram Nova-3 с резервом Nova-2, TTS — ElevenLabs Flash v2.5 с резервом
+Multilingual v2) сделана так же универсально: адаптер + конфигурация, цепочка моделей, те же классы исходов,
+таймауты, общий дедлайн и метрики. Распознавание — двумя путями: живой поток по WebSocket (быстрее) и
+REST-запрос с записанным фрагментом (запасной путь).
 
 ## Состав
 
@@ -28,12 +31,18 @@ components/cp_harness/            переносимое ядро, C99, без E
   include/cph_prompt.h            характер, контекст, история диалога
   include/cph_provider.h          vtable адаптера, конфигурация провайдера
   include/cph_harness.h           оркестратор: цепочка провайдеров, повторы, дедлайн, предохранитель
+  include/cph_audio.h             PCM-формат, источник/приёмник звука, WAV-заголовок
+  include/cph_stt.h               STT по REST: vtable адаптера, цепочка моделей, адаптер deepgram
+  include/cph_tts.h               TTS с потоковой выдачей звука: vtable, цепочка моделей, адаптер elevenlabs
+  include/cph_ws.h                минимальный клиент WebSocket (RFC 6455) поверх абстрактного потока байт
+  include/cph_stt_stream.h        живое распознавание Deepgram по WebSocket (сессия)
+  include/cph_dialog.h            реплика целиком: звук -> STT -> LLM -> TTS, задержки по этапам
   src/                            реализация
   host/                           тесты на ПК (CMake + ctest, ASan/UBSan, без зависимостей)
-components/cp_harness_esp/        транспорт на esp_http_client + esp-tls (пакет сертификатов)
+components/cp_harness_esp/        транспорт на esp_http_client, поток байт на esp-tls (пакет сертификатов), ГСЧ
   test_apps/build_check/          приложение-проверка сборки для esp32p4 и esp32s3
 third_party/cjson/                cJSON 1.7.18 (MIT) для сборок на ПК; в ESP-IDF — компонент json
-tools/cph_cli/                    программа для ПК: ask / bench / dump-request с настоящими провайдерами
+tools/cph_cli/                    программа для ПК: ask / bench / dump-request / stt / stt-live / tts / turn / bench-turn
 ```
 
 ## Как это работает
@@ -79,6 +88,117 @@ tools/cph_cli/                    программа для ПК: ask / bench / 
 Записанные фразы (`cph_canned_phrase_t`, [ПРЕДЛОЖЕНИЕ]), приоритет сверху вниз: DODGE (был отказ) →
 CONFUSED (невалидные/обрезанные ответы) → BROKEN (ошибки ключа/запроса/конфигурации) → BUSY (429/5xx) →
 NO_CONNECTION (сеть) → TOO_SLOW (таймауты/дедлайн). Вместе с номером фразы приходят настроение и звук.
+
+## Речь: STT, TTS и реплика целиком
+
+### Транспорт (расширение без поломки LLM-пути)
+
+В `cph_http_request_t` добавлен необязательный источник тела `body_read` (звук не обязан лежать в одном
+буфере), в `cph_http_response_t` — необязательная потоковая выдача `on_chunk` (звук TTS идёт в динамик по мере
+прихода: 16 кГц PCM16 — это 32 КБ/с). LLM-путь оставляет эти поля нулевыми и работает как раньше. Реализовано
+в фейковом транспорте тестов, в curl-транспорте CLI (заголовки и тело читаются из stdout curl по мере прихода)
+и в ESP-транспорте (низкоуровневые `esp_http_client_open / write / fetch_headers / read`, здесь таймаут —
+жёсткий по часам).
+
+### STT по REST (`cph_stt`, адаптер `deepgram`)
+
+`POST https://api.deepgram.com/v1/listen?model=nova-3&language=ru&smart_format=true&punctuate=true`,
+`Authorization: Token <ключ>`, `Content-Type: application/octet-stream`, тело — 44-байтный WAV-заголовок +
+PCM16 моно 16 кГц (формат сервер определяет по заголовку). Режим `raw` (голый PCM + `encoding=linear16&
+sample_rate=…&channels=…`) — опция [НЕ ПРОВЕРЕНО для REST]. Транскрипт —
+`results.channels[0].alternatives[0].transcript`; проверяется UTF-8, управляющие символы заменяются,
+длина ≤ 1024 байт. Цепочка моделей: nova-3 → nova-2. Политика: сеть/5xx/непонятный ответ — повтор той же
+модели (`max_attempts`), затем следующая; таймаут/4xx/429 — следующая; 401/403 — стоп (ключ общий).
+
+### TTS (`cph_tts`, адаптер `elevenlabs`)
+
+`POST https://api.elevenlabs.io/v1/text-to-speech/{voice_id}/stream?output_format=pcm_16000`,
+заголовок `xi-api-key`, тело JSON через cJSON: `text`, `model_id`, `language_code` (не отправляется моделям
+`*multilingual_v2*` — документация: «not supported for multilingual_v2 models»), `voice_settings`
+(`stability`, `similarity_boost`, `style`, `speed`, `use_speaker_boost` — всё опционально). Текст проверяется
+(UTF-8, ≤ 1000 байт). Звук отдаётся приёмнику целыми отсчётами: байт, разрезанный сетью посередине 16-битного
+отсчёта, склеивается со следующим куском (тест гоняет порции нечётной длины). Резервная модель включается
+только пока в динамик не ушло ни байта; если поток оборвался после начала звучания — `partial = true`, без
+повтора (иначе фраза начнётся заново).
+
+### Реплика целиком (`cph_dialog_turn`, `cph_dialog_turn_live`)
+
+Звук → STT → цепочка LLM → проверенный ответ → TTS `speech_ru` в приёмник. Задержки: STT (конец речи →
+текст), LLM, TTS (запрос → первый байт звука) и главное — **конец речи → первый байт ответа** (метрика этапа 3,
+цель — медиана ≤ 2,5 с). Запасные ходы (spec 3.4):
+
+| Что случилось | Что делает робот |
+|---|---|
+| STT не ответил / пустой текст | записанная фраза `NOT_HEARD` («Не расслышал…»), LLM не вызывается |
+| цепочка LLM исчерпана | записанная фраза от оркестратора (`CONFUSED`, `BUSY`, …), TTS не вызывается |
+| ответ без речи | только звук/движения, без фразы |
+| TTS отказал до первого байта | фраза `NO_VOICE`, настроение и движения ответа всё равно исполняются |
+| TTS оборвался после начала звука | фраза не играется, `tts.partial = true` |
+
+### Живое распознавание по WebSocket (`cph_ws`, `cph_stt_stream`)
+
+Свой минимальный клиент RFC 6455 в переносимом ядре: запрос upgrade со случайным `Sec-WebSocket-Key`
+(инжектируемый ГСЧ) и проверкой `Sec-WebSocket-Accept` (SHA-1 и base64 написаны здесь), маскирование
+кадров клиента, текст/бинарные/продолжения, фрагментированные сообщения, длины 7/16/64 бита с жёстким
+пределом размера сообщения, ping → pong, закрытие с кодами, ответ 1002/1007/1009 на нарушения протокола,
+частичные чтения/записи. Без расширений (permessage-deflate) и подпротоколов: ответ сервера с ними
+отвергается. Работает поверх `cph_stream_t` (connect/read с таймаутом/write/close), поэтому полностью
+проверяется на ПК с фейковым сервером.
+
+Сессия Deepgram: `wss://api.deepgram.com/v1/listen?model=nova-3&language=ru&encoding=linear16&sample_rate=16000&
+channels=1&interim_results=true&endpointing=300&utterance_end_ms=1000&vad_events=true&smart_format=true&
+punctuate=true`, `Authorization: Token <ключ>` в запросе upgrade; звук — бинарные кадры (≤ 8 КБ);
+управляющие сообщения — текстовые кадры `{"type":"KeepAlive"}` (при простое), `{"type":"Finalize"}` (конец
+речи), `{"type":"CloseStream"}`; ответы `Results` (`is_final`, `speech_final`, `from_finalize`,
+`channel.alternatives[0].transcript`), `UtteranceEnd`, `SpeechStarted`, `Metadata`, `Error`.
+`finish()` ждёт результат с `from_finalize` (или `Metadata`) не дольше `finalize_timeout_ms` (2,5 с);
+итоговый текст — склейка всех финальных сегментов.
+
+**Модель потоков.** Сессия однопоточная: `open / feed / poll / finish / abort` вызываются из ОДНОЙ задачи
+(сетевой). Задача микрофона их не вызывает — она отдаёт PCM сетевой задаче через собственную ограниченную
+очередь вызывающего (или через `read`-колбэк `cph_dialog_turn_live`). `feed()` блокирует не дольше
+`write_timeout_ms` (200 мс), `poll(0)` не блокирует. Внутри нет блокировок и скрытых потоков.
+
+**Переподключение.** Не открылось — одна повторная попытка. Оборвалось посреди фразы — одно переподключение
+и повторная отправка всего уже записанного. Снова сбой (или не удалась финализация) — весь записанный
+фрагмент уходит в REST; если и он не ответил — фраза `NOT_HEARD`. Для этого вызывающий держит всю реплику
+в буфере `keep`: 32 000 байт на секунду (15 с = 480 КБ в PSRAM); при переполнении запасные пути отключаются.
+
+## Откуда взяты факты о речевых API
+
+Сайты Deepgram и ElevenLabs закрыты прокси, у Context7 закончилась квота, поэтому источником стали
+официальные SDK с PyPI (сгенерированы Fern из определений API самих провайдеров): `deepgram-sdk 7.19.0` и
+`elevenlabs 2.79.0`.
+
+| Факт | Источник (файл SDK) |
+|---|---|
+| Deepgram REST: `POST /v1/listen`, база `https://api.deepgram.com`, тело — байты звука, `content-type: application/octet-stream` | `listen/v1/media/raw_client.py` (`transcribe_file`), `environment.py` |
+| Deepgram: `Authorization: Token <key>` | `core/client_wrapper.py` |
+| Deepgram: модели `nova-3`, `nova-2` (и др.) | `listen/v1/media/types/media_transcribe_request_model.py` |
+| Deepgram: `language` — BCP-47; `encoding` (linear16, …), `smart_format`, `punctuate` | там же, `raw_client.py` |
+| Deepgram REST-ответ: `results.channels[].alternatives[].transcript/confidence`, `metadata.duration/request_id` | `types/listen_v1response*.py` |
+| Deepgram ошибки: `{err_code, err_msg, request_id}` или `{category, message, details}` | `types/error_response_*.py` |
+| Deepgram live: `wss://api.deepgram.com/v1/listen`, параметры `model, language, encoding, sample_rate, channels, interim_results, endpointing, utterance_end_ms, vad_events, smart_format, punctuate`; заголовок `Authorization: Token …` | `listen/v1/raw_client.py` (`connect`), `environment.py` |
+| Deepgram live: `{"type":"KeepAlive"|"Finalize"|"CloseStream"}` текстом, звук бинарно | `listen/v1/socket_client.py`, `listen/v1/types/listen_v1_keep_alive*.py` и т.п. |
+| Deepgram live: `Results` (`is_final`, `speech_final`, `from_finalize`, `start`, `duration`, `channel.alternatives[].transcript`), `UtteranceEnd`, `SpeechStarted`, `Metadata`, `Error {variant, description, code?, message?}` | `listen/v1/types/listen_v1_results*.py`, `…utterance_end.py`, `…speech_started.py`, `…metadata.py`, `…error.py` |
+| ElevenLabs: `POST /v1/text-to-speech/{voice_id}/stream`, база `https://api.elevenlabs.io`, `xi-api-key`, `content-type: application/json` | `text_to_speech/raw_client.py` (`stream`), `core/client_wrapper.py`, `environment.py` |
+| ElevenLabs: `output_format` с вариантом `pcm_16000` (формат «codec_sample_rate»), `optimize_streaming_latency` 0..4 | `text_to_speech/types/text_to_speech_stream_request_output_format.py`, docstring `stream` |
+| ElevenLabs тело: `text, model_id, language_code, voice_settings{stability, similarity_boost, style, use_speaker_boost, speed}`; `language_code` не поддерживается моделями multilingual_v2 | `raw_client.py`, `types/voice_settings.py` |
+| ElevenLabs модели `eleven_flash_v2_5`, `eleven_multilingual_v2` | встречаются в SDK |
+| ElevenLabs 422: `{"detail":[{"loc","msg","type"}]}` | `types/http_validation_error.py`, `types/validation_error.py` |
+
+[НЕ ПРОВЕРЕНО] — сделано опциями с умолчанием:
+- поддержка русского (`language=ru`) моделями nova-3 / nova-2 и качество;
+- параметры голого PCM для REST (`encoding/sample_rate/channels`; в SDK для pre-recorded нет `sample_rate`) —
+  поэтому по умолчанию WAV-контейнер;
+- HTTP-статусы ошибок Deepgram и коды закрытия WebSocket; таймаут простоя live (KeepAlive раз в 4 с);
+  всегда ли `Finalize` даёт результат с `from_finalize` (finish завершается и по таймауту/Metadata);
+- что `pcm_16000` у ElevenLabs — знаковый 16-бит little-endian моно (так считаем);
+- тело ошибок ElevenLabs кроме 422 (принято `{"detail":{"status","message"}}`);
+- допустимые диапазоны `voice_settings`, наличие голоса с хорошим русским (voice_id выбирает владелец).
+
+Во всех тестах ответы провайдеров написаны вручную по этим описаниям. Ни одного живого запроса к Deepgram
+или ElevenLabs этот код не делал; проверено только против локальных макетов (python HTTP и WebSocket-сервер).
 
 ## Правила строгости контракта (spec 9.4, ADR-013)
 
@@ -140,11 +260,16 @@ NO_CONNECTION (сеть) → TOO_SLOW (таймауты/дедлайн). Вме�
 | рабочая область (`cph_harness_workspace_size`): статический промпт 8 КБ, динамический 2 КБ, текст 1 КБ, URL/ключ 0,8 КБ, тело запроса 32 КБ, ответ 16 КБ, текст модели 16 КБ | 77 633 Б |
 | `cph_result_t` | ~3 КБ |
 | временный DOM cJSON (куча, освобождается до возврата из `ask`) | ≤ `cph_json_heap_bound()`: ~59 КБ на 32-битном P4, 89,6 КБ на 64-битном ПК; реально в тестах 2–7 КБ |
+| `cph_stt_t` (буфер ответа 16 КБ) | ~19 КБ |
+| `cph_tts_t` (тело 4 КБ, ошибка 4 КБ, текст 2 КБ) | ~12 КБ |
+| `cph_stt_stream_t` (сообщение WebSocket ≤ 32 КБ, rx 2 КБ, tx 1 КБ, рукопожатие 2 КБ) | ~40 КБ |
+| `cph_dialog_result_t` | ~6,7 КБ |
+| буфер реплики `keep` для live (задаёт вызывающий) | 32 КБ на секунду речи |
 
 Граница кучи держится за счёт предварительной проверки текста (≤ 1024 значений, вложенность ≤ 8) и
 строк-ссылок cJSON при сборке запроса (большие строки не копируются). Тесты измеряют пик через
 перехват аллокатора cJSON и проверяют его против границы, в том числе на худшем входе (70,5 КБ на ПК).
-Итого пик ~170 КБ — разместить в PSRAM (на P4 32 МБ). mbedTLS/esp_http_client добавляют свои ~40–50 КБ
+Итого пик ~170 КБ для LLM и ещё ~80 КБ + `keep` для речи — разместить в PSRAM (на P4 32 МБ). mbedTLS/esp_http_client добавляют свои ~40–50 КБ
 на соединение (это память IDF).
 
 ## Почему запрос к Anthropic именно такой
@@ -233,6 +358,15 @@ idf.py -C components/cp_harness_esp/test_apps/build_check -B build/hc_s3 -D SDKC
     заменяется `*`.
 15. `effort = low`, `thinking` не отправляется, `max_tokens = 2048`, кэш 5 мин — для скорости живого
     диалога; всё настраивается.
+16. STT REST по умолчанию WAV-контейнер (самоописывающийся), а не голый PCM.
+17. Политика речи: 401/403 останавливают цепочку моделей (ключ один), остальное — следующая модель;
+    повтор той же модели только на сеть/5xx/непонятный ответ; таймауты STT 6 с на попытку, 7 с всего;
+    TTS 15 с на поток, новая модель не пробуется позже 4 с от начала и после первого байта звука.
+18. Live: endpointing 300 мс, utterance_end 1000 мс, interim и vad_events включены, KeepAlive через 4 с
+    простоя, финализация ≤ 2,5 с, кадры звука ≤ 8 КБ, максимум сообщения 16 КБ.
+19. Переподключение live: одно; затем REST с записанным звуком; затем фраза `NOT_HEARD`.
+20. Новые записанные фразы `NOT_HEARD` и `NO_VOICE` (с настроением/звуком по умолчанию).
+21. Текст WebSocket проверяется как UTF-8 с допуском символа U+0000 (он законен в RFC 6455).
 
 ## Что не проверено (нет ключей и железа)
 
@@ -246,3 +380,8 @@ idf.py -C components/cp_harness_esp/test_apps/build_check -B build/hc_s3 -D SDKC
 - Транспорт ESP-IDF только собран (esp32p4 и esp32s3); TLS-рукопожатие, повторное использование
   соединения и поведение таймаутов на железе не проверялись. Wi-Fi на P4 (esp_hosted) не входит в задачу.
 - Объём токенов статического промпта и проход порога кэширования 512 токенов — [НЕ ИЗМЕРЕНО].
+- Речь: ни одного вызова Deepgram/ElevenLabs; живой WebSocket проверен только против локального python-
+  сервера без TLS; TLS-путь `esp-tls` и OpenSSL в CLI только собраны. Задержка «конец речи → первый звук»
+  на реальных провайдерах не измерена — для этого `cph_cli bench-turn` (REST) и `bench-turn --live`.
+- Live-распознавание Deepgram по WebSocket в этой версии ЕСТЬ (cph_stt_stream); не реализованы: TTS по
+  WebSocket у ElevenLabs, потоковая выдача LLM (SSE) и отправка речи в TTS до конца ответа LLM.

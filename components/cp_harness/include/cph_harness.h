@@ -57,10 +57,14 @@ typedef enum {
     CPH_CANNED_CONFUSED,      /* invalid / truncated answers: "Хм, мысль убежала, повтори?" */
     CPH_CANNED_DODGE,         /* refusal: playful topic change */
     CPH_CANNED_BUSY,          /* 429 / 5xx: "Мои мозги сейчас заняты..." */
-    CPH_CANNED_BROKEN         /* auth / request / build errors (configuration): "Что-то со мной не так" */
+    CPH_CANNED_BROKEN,        /* auth / request / build errors (configuration): "Что-то со мной не так" */
+    CPH_CANNED_NOT_HEARD,     /* dialogue turn: STT failed or the transcript is empty: "Не расслышал..." */
+    CPH_CANNED_NO_VOICE       /* dialogue turn: TTS failed before any audio (reply mood / motions still valid) */
 } cph_canned_phrase_t;
 
 const char *cph_canned_name(cph_canned_phrase_t p);
+/* Fills *r with the empty-speech reply (mood, eye colour, sfx) that accompanies a canned phrase. */
+void cph_canned_reply(cph_canned_phrase_t p, cph_reply_t *r);
 
 typedef struct {
     uint8_t provider_index;

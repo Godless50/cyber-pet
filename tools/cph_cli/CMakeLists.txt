@@ -30,12 +30,20 @@ add_library(cph_cli_core STATIC
     ${CPH_DIR}/src/cph_provider.c
     ${CPH_DIR}/src/cph_adapter_anthropic.c
     ${CPH_DIR}/src/cph_adapter_openai.c
-    ${CPH_DIR}/src/cph_harness.c)
+    ${CPH_DIR}/src/cph_harness.c
+    ${CPH_DIR}/src/cph_audio.c
+    ${CPH_DIR}/src/cph_stt.c
+    ${CPH_DIR}/src/cph_tts.c
+    ${CPH_DIR}/src/cph_ws.c
+    ${CPH_DIR}/src/cph_stt_stream.c
+    ${CPH_DIR}/src/cph_dialog.c)
 target_include_directories(cph_cli_core PUBLIC ${CPH_DIR}/include PRIVATE ${CPH_DIR}/src ${REPO}/components/cp_proto/include)
 target_compile_options(cph_cli_core PRIVATE ${WARN} ${SAN})
 target_link_libraries(cph_cli_core PUBLIC cph_cli_cjson)
 
-add_executable(cph_cli src/main.c src/cli_config.c src/curl_transport.c)
+find_package(OpenSSL REQUIRED)
+
+add_executable(cph_cli src/main.c src/cli_config.c src/curl_transport.c src/ossl_stream.c)
 target_compile_options(cph_cli PRIVATE ${WARN} ${SAN})
-target_link_libraries(cph_cli PRIVATE cph_cli_core)
+target_link_libraries(cph_cli PRIVATE cph_cli_core OpenSSL::SSL OpenSSL::Crypto)
 target_link_options(cph_cli PRIVATE ${SAN})

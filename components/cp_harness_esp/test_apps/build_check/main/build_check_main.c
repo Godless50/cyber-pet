@@ -1,12 +1,15 @@
 /*
- * Build check for the AI harness on ESP-IDF: wires cp_harness to the esp_http_client transport and
- * links everything. It does not bring up a network (Wi-Fi on the P4 needs esp_hosted, out of scope):
- * `s_network_ready` stays false, so the ask() path is compiled and linked but not executed, and the
- * app only reports the memory layout.
+ * Build check for the AI harness on ESP-IDF: wires the LLM chain, Deepgram STT (REST + live WebSocket),
+ * ElevenLabs TTS and the dialogue turn to the esp_http_client transport, the esp-tls stream and the
+ * hardware RNG, and links everything. It does not bring up a network (Wi-Fi on the P4 needs esp_hosted,
+ * out of scope): `s_network_ready` stays false, so the request paths are compiled and linked but not
+ * executed; the app only reports the memory layout.
  */
 #include <stdio.h>
 #include <string.h>
 
+#include "cph_dialog.h"
+#include "cph_esp_stream.h"
 #include "cph_esp_transport.h"
 #include "cph_harness.h"
 #include "esp_heap_caps.h"
@@ -14,22 +17,63 @@
 
 static const char *TAG = "cph_check";
 
-/* In firmware the key comes from encrypted NVS / flash (ADR-017); never hard-code a real key. */
+/* In firmware the keys come from encrypted NVS / flash (ADR-017); never hard-code real keys. */
 static const char k_key_placeholder[] = "REPLACE_ME";
 
 static volatile bool s_network_ready = false;
-static cph_harness_t s_harness;
-static cph_esp_transport_t s_transport;
-static cph_result_t s_result;
+
+typedef struct {
+    cph_harness_t harness;
+    cph_esp_transport_t transport;
+    cph_esp_stream_t stream;
+    cph_stt_t stt;
+    cph_tts_t tts;
+    cph_stt_stream_t live;
+    cph_stt_stream_cfg_t live_cfg;
+    cph_dialog_result_t turn;
+    uint8_t keep[16000 * 2 * 15]; /* 15 s of 16 kHz mono PCM16 for reconnect / REST fallback */
+} app_state_t;
+
+static void *big_alloc(size_t n)
+{
+    void *p = heap_caps_malloc(n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    return p != NULL ? p : heap_caps_malloc(n, MALLOC_CAP_8BIT);
+}
+
+static bool speaker_write(void *user, const uint8_t *pcm, size_t len)
+{
+    (void)user;
+    (void)pcm;
+    (void)len; /* would go to the I2S task queue */
+    return true;
+}
+
+static size_t mic_read(void *user, uint8_t *buf, size_t cap, uint32_t timeout_ms, bool *eos)
+{
+    (void)user;
+    (void)buf;
+    (void)cap;
+    (void)timeout_ms;
+    *eos = true; /* would come from the microphone task + VAD */
+    return 0;
+}
 
 void app_main(void)
 {
     cph_provider_t providers[2];
     cph_harness_config_t hc;
     cph_esp_transport_config_t tc;
+    cph_stt_cfg_t sc;
+    cph_tts_cfg_t ttc;
     cph_status_t st;
     size_t ws_size;
     void *ws;
+    app_state_t *a = (app_state_t *)big_alloc(sizeof(app_state_t));
+    if (a == NULL) {
+        ESP_LOGE(TAG, "no memory for %u bytes of state", (unsigned)sizeof(app_state_t));
+        return;
+    }
+    memset(a, 0, sizeof(*a));
 
     cph_provider_cfg_defaults(&providers[0].cfg);
     providers[0].adapter = &cph_adapter_anthropic;
@@ -37,7 +81,6 @@ void app_main(void)
     providers[0].cfg.base_url = "https://api.anthropic.com";
     providers[0].cfg.model = "claude-haiku-5-5";
     providers[0].cfg.api_key = k_key_placeholder;
-
     cph_provider_cfg_defaults(&providers[1].cfg);
     providers[1].adapter = &cph_adapter_openai_compat;
     providers[1].cfg.name = "deepseek";
@@ -46,38 +89,72 @@ void app_main(void)
     providers[1].cfg.api_key = k_key_placeholder;
 
     cph_esp_transport_config_defaults(&tc);
-    if (cph_esp_transport_init(&s_transport, &tc) != ESP_OK) {
+    if (cph_esp_transport_init(&a->transport, &tc) != ESP_OK) {
         ESP_LOGE(TAG, "transport init failed");
+        heap_caps_free(a);
         return;
     }
+    cph_esp_stream_init(&a->stream);
     cph_harness_config_defaults(&hc);
     hc.providers = providers;
     hc.provider_count = 2;
-    hc.transport = cph_esp_transport_iface(&s_transport);
+    hc.transport = cph_esp_transport_iface(&a->transport);
     hc.clock = cph_esp_clock();
     ws_size = cph_harness_workspace_size(&hc);
-    ws = heap_caps_malloc(ws_size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (ws == NULL) {
-        ws = heap_caps_malloc(ws_size, MALLOC_CAP_8BIT);
-    }
+    ws = big_alloc(ws_size);
     if (ws == NULL) {
         ESP_LOGE(TAG, "no memory for the %u byte workspace", (unsigned)ws_size);
-        cph_esp_transport_deinit(&s_transport);
+        heap_caps_free(a);
         return;
     }
     hc.workspace = ws;
     hc.workspace_bytes = ws_size;
-    st = cph_harness_init(&s_harness, &hc);
-    ESP_LOGI(TAG, "harness init: %s; workspace %u B, harness %u B, result %u B, cJSON heap bound %u B",
-             cph_status_name(st), (unsigned)ws_size, (unsigned)sizeof(s_harness), (unsigned)sizeof(s_result),
+    st = cph_harness_init(&a->harness, &hc);
+
+    cph_stt_cfg_defaults(&sc);
+    sc.api_key = k_key_placeholder;
+    if (st == CPH_OK) {
+        st = cph_stt_init(&a->stt, &cph_stt_deepgram, &sc, hc.transport, hc.clock, 7000);
+    }
+    cph_tts_cfg_defaults(&ttc);
+    ttc.api_key = k_key_placeholder;
+    ttc.voice_id = "VOICE_ID_FROM_ELEVENLABS";
+    if (st == CPH_OK) {
+        st = cph_tts_init(&a->tts, &cph_tts_elevenlabs, &ttc, hc.transport, hc.clock, 20000);
+    }
+    cph_stt_stream_cfg_defaults(&a->live_cfg);
+    a->live_cfg.api_key = k_key_placeholder;
+    ESP_LOGI(TAG,
+             "init: %s; workspace %u B, harness %u B, stt %u B, tts %u B, live session %u B, turn result %u B, "
+             "cJSON heap bound %u B",
+             cph_status_name(st), (unsigned)ws_size, (unsigned)sizeof(a->harness), (unsigned)sizeof(a->stt),
+             (unsigned)sizeof(a->tts), (unsigned)sizeof(a->live), (unsigned)sizeof(a->turn),
              (unsigned)cph_json_heap_bound(&hc));
     if (st == CPH_OK && s_network_ready) {
-        static const char text[] = "Привет! Как дела?";
-        cph_context_t ctx = cph_context_default();
-        st = cph_harness_ask(&s_harness, &ctx, text, strlen(text), &s_result);
-        ESP_LOGI(TAG, "ask: %s, source %d, speech: %s", cph_status_name(st), (int)s_result.source,
-                 s_result.reply.speech);
+        cph_dialog_t d;
+        cph_live_audio_t mic;
+        cph_audio_sink_t spk;
+        memset(&d, 0, sizeof(d));
+        d.stt = &a->stt;
+        d.llm = &a->harness;
+        d.tts = &a->tts;
+        d.clock = hc.clock;
+        d.live_cfg = &a->live_cfg;
+        d.live_stream = cph_esp_stream_iface(&a->stream);
+        d.rng = cph_esp_rng();
+        d.live = &a->live;
+        memset(&mic, 0, sizeof(mic));
+        mic.read = mic_read;
+        mic.keep = a->keep;
+        mic.keep_cap = sizeof(a->keep);
+        spk.write = speaker_write;
+        spk.user = NULL;
+        st = cph_dialog_turn_live(&d, &mic, NULL, &spk, &a->turn);
+        ESP_LOGI(TAG, "turn: %s, path %s, stt %u ms, llm %u ms, tts ttfb %u ms, end->audio %u ms", cph_status_name(st),
+                 cph_stt_path_name(a->turn.stt_path), (unsigned)a->turn.stt_ms, (unsigned)a->turn.llm_ms,
+                 (unsigned)a->turn.tts_ttfb_ms, (unsigned)a->turn.end_to_first_audio_ms);
     }
-    cph_esp_transport_deinit(&s_transport);
+    cph_esp_transport_deinit(&a->transport);
     heap_caps_free(ws);
+    heap_caps_free(a);
 }

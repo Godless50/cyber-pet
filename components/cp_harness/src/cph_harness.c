@@ -18,6 +18,8 @@ const char *cph_canned_name(cph_canned_phrase_t p)
     case CPH_CANNED_DODGE: return "dodge";
     case CPH_CANNED_BUSY: return "busy";
     case CPH_CANNED_BROKEN: return "broken";
+    case CPH_CANNED_NOT_HEARD: return "not_heard";
+    case CPH_CANNED_NO_VOICE: return "no_voice";
     }
     return "unknown";
 }
@@ -324,7 +326,7 @@ static cph_canned_phrase_t choose_canned(const cph_result_t *out)
     return CPH_CANNED_NO_CONNECTION; /* everything skipped by open breakers */
 }
 
-static void fill_canned(cph_result_t *out)
+void cph_canned_reply(cph_canned_phrase_t p, cph_reply_t *r)
 {
     static const struct {
         cph_mood_t mood;
@@ -337,19 +339,27 @@ static void fill_canned(cph_result_t *out)
         {CPH_MOOD_SLY, CPH_SFX_GIGGLE},     /* DODGE */
         {CPH_MOOD_SLEEPY, CPH_SFX_YAWN},    /* BUSY */
         {CPH_MOOD_SAD, CPH_SFX_BEEP_SAD},   /* BROKEN */
+        {CPH_MOOD_CURIOUS, CPH_SFX_HMM},    /* NOT_HEARD */
+        {CPH_MOOD_SAD, CPH_SFX_BEEP_SAD},   /* NO_VOICE */
     };
     const cph_mood_info_t *mi;
+    size_t i = (size_t)p < sizeof(k_map) / sizeof(k_map[0]) ? (size_t)p : 0;
+    cph_reply_reset(r);
+    r->mood = k_map[i].mood;
+    r->sfx = k_map[i].sfx;
+    mi = cph_mood_info(r->mood);
+    r->eye_r = mi->r;
+    r->eye_g = mi->g;
+    r->eye_b = mi->b;
+}
+
+static void fill_canned(cph_result_t *out)
+{
     out->source = CPH_SRC_CANNED;
     out->provider_index = -1;
     out->provider_name = "";
     out->canned_phrase = choose_canned(out);
-    cph_reply_reset(&out->reply);
-    out->reply.mood = k_map[out->canned_phrase].mood;
-    out->reply.sfx = k_map[out->canned_phrase].sfx;
-    mi = cph_mood_info(out->reply.mood);
-    out->reply.eye_r = mi->r;
-    out->reply.eye_g = mi->g;
-    out->reply.eye_b = mi->b;
+    cph_canned_reply(out->canned_phrase, &out->reply);
 }
 
 /* One HTTP attempt on provider i. Returns the outcome; fills a (may be NULL when the record is full). */
@@ -374,6 +384,7 @@ static cph_outcome_t run_attempt(cph_harness_t *h, size_t i, uint32_t timeout_ms
         }
         return CPH_OUT_BUILD_ERROR;
     }
+    memset(&rq, 0, sizeof(rq));
     rq.url = h->req.url;
     rq.headers = h->req.headers;
     rq.header_count = h->req.header_count;
