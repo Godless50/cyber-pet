@@ -141,11 +141,12 @@ typedef struct {
 #define CPH_REPAIR_UNKNOWN_FIELD (1u << 10)
 #define CPH_REPAIR_DUPLICATE_KEY (1u << 11)
 #define CPH_REPAIR_STEP_GATED (1u << 12) /* a step was removed because of the robot state (lifted / inhibited) */
+#define CPH_REPAIR_PLAN_WITHHELD (1u << 13) /* extracted object was not the only JSON value: motions dropped */
 /* Repairs that change what the robot does or says (DEFAULTED, ENUM_CASE, SPEECH_CONTROL, THOUGHT,
  * UNKNOWN_FIELD, DUPLICATE_KEY are cosmetic). The CLI counts replies with these bits as "repaired". */
 #define CPH_REPAIR_SIGNIFICANT_MASK                                                                    \
     (CPH_REPAIR_EXTRACTED | CPH_REPAIR_ENUM_UNKNOWN | CPH_REPAIR_COLOR | CPH_REPAIR_SPEECH_CLIPPED |     \
-     CPH_REPAIR_STEP_DROPPED | CPH_REPAIR_STEP_CLAMPED)
+     CPH_REPAIR_STEP_DROPPED | CPH_REPAIR_STEP_CLAMPED | CPH_REPAIR_PLAN_WITHHELD)
 
 typedef struct {
     char thought[CPH_THOUGHT_MAX_BYTES + 1]; /* log only, never spoken */
@@ -170,7 +171,8 @@ typedef enum {
     CPH_CONTRACT_SYNTAX,        /* I1 */
     CPH_CONTRACT_NO_SPEECH,     /* I2 */
     CPH_CONTRACT_BAD_UTF8,      /* I2 */
-    CPH_CONTRACT_WRONG_TYPE     /* I3 */
+    CPH_CONTRACT_WRONG_TYPE,    /* I3 */
+    CPH_CONTRACT_NO_MEMORY      /* the validator's temporary state could not be allocated */
 } cph_contract_result_t;
 
 const char *cph_contract_result_name(cph_contract_result_t r);

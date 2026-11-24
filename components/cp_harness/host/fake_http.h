@@ -18,6 +18,8 @@ typedef struct {
     size_t drop_at;    /* > 0: EOF after this many bytes (connection cut mid-response) */
     size_t stall_at;   /* > 0: no more bytes after this many (reads time out forever) */
     bool no_answer;    /* the server reads the request and never answers */
+    bool close_on_request; /* the server reads the request, then closes without a byte (it may have acted) */
+    const char *after; /* unsolicited bytes that become readable once this response was delivered */
 } fh_resp_t;
 
 typedef struct {
@@ -34,6 +36,8 @@ typedef struct {
     bool close_idle;             /* the server closes every connection right after a complete response,
                                     without telling the client (stale keep-alive) */
     bool write_block;            /* writes accept nothing (TIMEOUT after the timeout) */
+    int write_fail_next;         /* the next N writes fail with CPH_ST_IO (connection broke while writing) */
+    const char *junk;            /* unsolicited bytes pending (from fh_resp_t.after) */
     size_t write_chunk;          /* max bytes accepted per write, 0 = all */
     /* state */
     size_t next;

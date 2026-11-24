@@ -669,6 +669,7 @@ int cli_config_load(cli_config_t *c, const char *path, char *err, size_t errcap)
         }
         c->provider_count++;
     }
+    c->has_context = cJSON_GetObjectItemCaseSensitive(root, "context") != NULL;
     if (load_context(c, cJSON_GetObjectItemCaseSensitive(root, "context"), err, errcap)) {
         return -1;
     }

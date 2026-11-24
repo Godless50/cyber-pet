@@ -282,8 +282,10 @@ static void test_stale_keepalive_retry(void)
     CHECK(g_c.connected); /* the client does not know yet */
     CHECK_EQ(cph_http1_post(&g_c, &rq, &rs), CPH_TR_OK);
     CHECK_STR(rs.body, "b");
-    CHECK_EQ(g_c.stale_retries, 1);
+    CHECK_EQ(g_c.idle_dead, 1);      /* the liveness read saw the close BEFORE the request was sent */
+    CHECK_EQ(g_c.stale_retries, 0);
     CHECK_EQ(g_srv.connects, 2);
+    CHECK_EQ(g_srv.requests, 2);     /* nothing was sent into the dead connection */
 }
 
 static size_t g_pull_pos;
@@ -319,11 +321,11 @@ static void test_body_read_upload(void)
     CHECK_EQ(cph_http1_post(&g_c, &rq, &rs), CPH_TR_OK);
     REQUIRE(fh_request(&g_srv, 0, g_reqbuf, sizeof(g_reqbuf)));
     CHECK(strstr(g_reqbuf, "\r\n\r\n" "RIFF....WAVEfmt binary upload of some length") != NULL);
-    /* a stale connection with a pulled body is NOT retried (the source cannot be replayed) */
-    g_srv.close_idle = true;
+    /* a server-closed idle connection is detected before the (not replayable) pulled body is sent */
     g_srv.server_closed = true;
     g_pull_pos = 0;
-    CHECK_EQ(cph_http1_post(&g_c, &rq, &rs), CPH_TR_IO);
+    CHECK_EQ(cph_http1_post(&g_c, &rq, &rs), CPH_TR_OK);
+    CHECK_EQ(g_c.idle_dead, 1);
     CHECK_EQ(g_c.stale_retries, 0);
 }
 
@@ -587,6 +589,230 @@ static void test_fuzz(void)
     printf("    20000 HTTP response fuzz iterations\n");
 }
 
+/* ---- second review (H1, M1, L1, L2) ---- */
+
+static uint32_t g_cb_sleep;
+static size_t g_cb_bytes, g_cb_calls;
+static bool slow_chunk(void *user, const char *data, size_t len)
+{
+    (void)user;
+    (void)data;
+    g_cb_bytes += len;
+    g_cb_calls++;
+    g_now += g_cb_sleep; /* a synchronous TTS request inside the callback */
+    return true;
+}
+
+/* H1(a): time spent in on_chunk is neither stall nor network time. Before: TIMEOUT after the first callback
+ * with 29 response bytes still unread (t_http1 T1), and a 4500 ms request that only spent 15 s in its
+ * callback (T6) needed the whole callback time inside its deadline. */
+static void test_callback_time_not_counted(void)
+{
+    static const char body40[] = "HTTP/1.1 200 OK\r\nContent-Length: 40\r\n\r\n0123456789012345678901234567890123456789";
+    fh_resp_t s[2];
+    cph_http_request_t rq = mkreq("{}", 20000);
+    cph_http_response_t rs = mkresp();
+    uint32_t t0;
+    memset(s, 0, sizeof(s));
+    s[0].bytes = body40;
+    s[1].bytes = body40;
+    s[1].stall_at = 50; /* second response: the server really stalls after 50 bytes */
+    setup(s, 2);
+    g_srv.read_chunk = 11;
+    rq.stall_timeout_ms = 3000;
+    rs.on_chunk = slow_chunk;
+    g_cb_sleep = 3500;
+    g_cb_bytes = 0;
+    CHECK_EQ(cph_http1_post(&g_c, &rq, &rs), CPH_TR_OK);
+    CHECK_EQ(g_cb_bytes, 40);
+    CHECK(g_c.connected); /* healthy and reusable */
+    /* a real stall still fires: 3000 ms of WAITING after the last byte, the callbacks not counted */
+    rs = mkresp();
+    rs.on_chunk = slow_chunk;
+    g_cb_bytes = 0;
+    g_cb_calls = 0;
+    t0 = g_now;
+    CHECK_EQ(cph_http1_post(&g_c, &rq, &rs), CPH_TR_TIMEOUT);
+    CHECK(g_cb_bytes > 0 && g_cb_bytes < 40);
+    {
+        uint32_t cb_total = (uint32_t)g_cb_calls * 3500u;
+        CHECK(g_now - t0 - cb_total >= 3000u && g_now - t0 - cb_total <= 3000u + 200u);
+    }
+    /* 4500 ms network budget, 15 s spent in one callback */
+    memset(s, 0, sizeof(s));
+    s[0].bytes = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n0123456789";
+    setup(s, 1);
+    rq = mkreq("{}", 4500);
+    rs = mkresp();
+    rs.on_chunk = slow_chunk;
+    g_srv.read_chunk = 64;
+    g_cb_sleep = 15000;
+    t0 = g_now;
+    CHECK_EQ(cph_http1_post(&g_c, &rq, &rs), CPH_TR_OK);
+    CHECK(g_now - t0 >= 15000u);
+    /* while callbacks are counted out, a trickling server still hits the network deadline */
+    memset(s, 0, sizeof(s));
+    s[0].bytes = body40;
+    setup(s, 1);
+    rq = mkreq("{}", 2000);
+    rs = mkresp();
+    rs.on_chunk = slow_chunk;
+    g_cb_sleep = 1000;
+    g_srv.read_chunk = 1;
+    g_srv.read_advance_ms = 200;
+    g_cb_calls = 0;
+    t0 = g_now;
+    CHECK_EQ(cph_http1_post(&g_c, &rq, &rs), CPH_TR_TIMEOUT);
+    CHECK(g_now - t0 - (uint32_t)g_cb_calls * 1000u <= 2000u + 200u + 100u); /* + one trickle read + slice */
+}
+
+/* M1: a request that was completely written is never sent a second time. Before: the server received the
+ * POST, closed without answering, and the client sent it again on a new connection (3 POSTs for 2 calls). */
+static void test_no_duplicate_post(void)
+{
+    fh_resp_t s[3];
+    cph_http_request_t rq = mkreq("{\"model\":\"m\"}", 5000);
+    cph_http_response_t rs = mkresp();
+    memset(s, 0, sizeof(s));
+    s[0].bytes = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+    s[1].bytes = "";
+    s[1].close_on_request = true;
+    s[2].bytes = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+    setup(s, 3);
+    CHECK_EQ(cph_http1_post(&g_c, &rq, &rs), CPH_TR_OK);
+    g_now += 10;
+    CHECK_EQ(cph_http1_post(&g_c, &rq, &rs), CPH_TR_IO);
+    CHECK_EQ(g_srv.requests, 2); /* first + one: no duplicate */
+    CHECK_EQ(g_c.stale_retries, 0);
+    /* the connection broke while WRITING on a reused connection: retried once on a fresh one */
+    memset(s, 0, sizeof(s));
+    s[0].bytes = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+    s[1].bytes = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+    setup(s, 2);
+    CHECK_EQ(cph_http1_post(&g_c, &rq, &rs), CPH_TR_OK);
+    g_srv.write_fail_next = 1;
+    CHECK_EQ(cph_http1_post(&g_c, &rq, &rs), CPH_TR_OK);
+    CHECK_EQ(g_c.stale_retries, 1);
+    CHECK_EQ(g_srv.requests, 2);
+    CHECK_EQ(g_srv.connects, 2);
+    /* idle age: an old connection is replaced before use */
+    memset(s, 0, sizeof(s));
+    s[0].bytes = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+    s[1].bytes = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+    setup(s, 2);
+    CHECK_EQ(cph_http1_post(&g_c, &rq, &rs), CPH_TR_OK);
+    g_now += 4001;
+    CHECK_EQ(cph_http1_post(&g_c, &rq, &rs), CPH_TR_OK);
+    CHECK_EQ(g_c.idle_expired, 1);
+    CHECK_EQ(g_srv.connects, 2);
+    /* unexpected bytes on the idle connection: replaced, the junk never parsed as the next response */
+    memset(s, 0, sizeof(s));
+    s[0].bytes = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+    s[0].after = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nevil";
+    s[1].bytes = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ngood";
+    setup(s, 2);
+    g_srv.read_chunk = 64;
+    CHECK_EQ(cph_http1_post(&g_c, &rq, &rs), CPH_TR_OK);
+    CHECK_EQ(cph_http1_post(&g_c, &rq, &rs), CPH_TR_OK);
+    CHECK_STR(rs.body, "good");
+    CHECK_EQ(g_c.idle_dead, 1);
+}
+
+/* L1 / L2: ambiguous framing (t_http1 T3-T5). */
+static void test_framing_rules(void)
+{
+    static const char *const io[] = {
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding : chunked\r\nContent-Length: 3\r\n\r\n2\r\nok\r\n0\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Length\t: 2\r\n\r\nok",
+    };
+    size_t i;
+    for (i = 0; i < sizeof(io) / sizeof(io[0]); i++) {
+        fh_resp_t s[1];
+        cph_http_request_t rq = mkreq("{}", 3000);
+        cph_http_response_t rs = mkresp();
+        memset(s, 0, sizeof(s));
+        s[0].bytes = io[i];
+        setup(s, 1);
+        CHECK_EQ(cph_http1_post(&g_c, &rq, &rs), CPH_TR_IO);
+        CHECK(!g_c.connected);
+    }
+    {
+        fh_resp_t s[1];
+        cph_http_request_t rq = mkreq("{}", 3000);
+        cph_http_response_t rs = mkresp();
+        memset(s, 0, sizeof(s));
+        s[0].bytes = "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n";
+        setup(s, 1);
+        CHECK_EQ(cph_http1_post(&g_c, &rq, &rs), CPH_TR_OK);
+        CHECK_STR(rs.body, "ok");   /* chunked framing used */
+        CHECK(!g_c.connected);     /* but never reused */
+    }
+}
+
+/* Token fuzz (port of review_harness2/t_fuzz.c): random framing tokens, partial writes, random EOF and
+ * callback aborts - never a crash, never more than body_cap - 1 bytes. */
+static uint32_t g_frng = 1;
+static uint32_t frnd(void)
+{
+    g_frng = g_frng * 1103515245u + 12345u;
+    return g_frng >> 8;
+}
+static bool fuzz_chunk(void *u, const char *d, size_t n)
+{
+    (void)u;
+    (void)d;
+    (void)n;
+    return frnd() % 50 != 0;
+}
+
+static void test_token_fuzz(void)
+{
+    static const char *const toks[] = {"HTTP/1.1 200 OK\r\n", "HTTP/1.0 100 Continue\r\n", "HTTP/1.1 204 x\r\n",
+                                       "Content-Length: 5\r\n", "Content-Length: 0\r\n", "Transfer-Encoding: chunked\r\n",
+                                       "Connection: close\r\n", "\r\n", "5\r\nhello\r\n", "0\r\n", "fffffffffffffff\r\n",
+                                       "X: y\r\n", "Retry-After: 99999999999\r\n", "a;ext=1\r\n0123456789\r\n", "\n", "abc",
+                                       "Content-Length: 18446744073709551615\r\n", "X : y\r\n"};
+    static char resp[2048];
+    unsigned it;
+    for (it = 0; it < 60000; it++) {
+        fh_resp_t s[1];
+        cph_http_request_t rq;
+        cph_http_response_t rs = mkresp();
+        size_t k, nt = frnd() % 14, n = 0;
+        for (k = 0; k < nt; k++) {
+            const char *t = toks[frnd() % (sizeof(toks) / sizeof(toks[0]))];
+            size_t l = strlen(t);
+            if (n + l < sizeof(resp)) {
+                memcpy(resp + n, t, l);
+                n += l;
+            }
+        }
+        memset(s, 0, sizeof(s));
+        s[0].bytes = resp;
+        s[0].len = n;
+        s[0].close_after = (frnd() & 1u) != 0;
+        if (n == 0) {
+            s[0].bytes = "";
+            s[0].close_on_request = true;
+        }
+        setup(s, 1);
+        g_srv.read_chunk = 1 + frnd() % 9;
+        g_srv.write_chunk = 1 + frnd() % 50;
+        rq = mkreq("{}", 1 + frnd() % 3000);
+        rq.stall_timeout_ms = frnd() % 2 ? 0 : 200;
+        rs.body_cap = 1 + frnd() % 64;
+        if (frnd() % 2) {
+            rs.on_chunk = fuzz_chunk;
+        }
+        (void)cph_http1_post(&g_c, &rq, &rs);
+        CHECK(rs.on_chunk != NULL || rs.body_len < rs.body_cap);
+        CHECK(rs.err != CPH_TR_OK || rs.http_status >= 200);
+    }
+}
+
 int main(void)
 {
     heap_meter_install();
@@ -603,6 +829,10 @@ int main(void)
     RUN(test_connect_errors);
     RUN(test_pool);
     RUN(test_fuzz);
+    RUN(test_callback_time_not_counted);
+    RUN(test_no_duplicate_post);
+    RUN(test_framing_rules);
+    RUN(test_token_fuzz);
     CHECK_EQ(heap_meter_live_blocks(), 0);
     return test_summary("test_http1");
 }

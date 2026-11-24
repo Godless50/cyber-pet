@@ -10,6 +10,9 @@
 #include "heap_meter.h"
 #include "test_util.h"
 
+/* a known robot state (on the floor, motion allowed); NULL means "unknown" = motion inhibited */
+static cph_context_t g_ctx_known;
+
 #define DG_KEY "dg-secret-0123456789abcdef"
 #define EL_KEY "el-secret-fedcba9876543210"
 
@@ -576,7 +579,7 @@ static void test_dialog_rest(void)
     src = cph_mem_audio_source(&mem, g_pcm, sizeof(g_pcm));
     sk = sink();
     speech_end = g_net.now - 100; /* VAD detected the end 100 ms before the call */
-    REQUIRE(cph_dialog_turn(&d, &src, speech_end, NULL, &sk, &r) == CPH_OK);
+    REQUIRE(cph_dialog_turn(&d, &src, speech_end, &g_ctx_known, &sk, &r) == CPH_OK);
     CHECK_EQ(r.canned, CPH_CANNED_NONE);
     CHECK_STR(r.stt.text, "Привет, робот! Как дела?");
     CHECK(r.llm_called && r.tts_called);
@@ -610,7 +613,7 @@ static void test_dialog_fallbacks(void)
     d = dialog();
     src = cph_mem_audio_source(&mem, g_pcm, sizeof(g_pcm));
     sk = sink();
-    REQUIRE(cph_dialog_turn(&d, &src, 0, NULL, &sk, &r) == CPH_OK);
+    REQUIRE(cph_dialog_turn(&d, &src, 0, &g_ctx_known, &sk, &r) == CPH_OK);
     CHECK_EQ(r.canned, CPH_CANNED_NOT_HEARD);
     CHECK(!r.llm_called);
     CHECK_EQ(g_net.calls, 1);
@@ -624,7 +627,7 @@ static void test_dialog_fallbacks(void)
     harness_setup();
     d = dialog();
     src = cph_mem_audio_source(&mem, g_pcm, sizeof(g_pcm));
-    REQUIRE(cph_dialog_turn(&d, &src, 0, NULL, &sk, &r) == CPH_OK);
+    REQUIRE(cph_dialog_turn(&d, &src, 0, &g_ctx_known, &sk, &r) == CPH_OK);
     CHECK_EQ(r.canned, CPH_CANNED_NOT_HEARD);
     CHECK_EQ(r.stt.attempt_count, 2);
     /* LLM exhausted -> its canned phrase, no TTS */
@@ -636,7 +639,7 @@ static void test_dialog_fallbacks(void)
     harness_setup();
     d = dialog();
     src = cph_mem_audio_source(&mem, g_pcm, sizeof(g_pcm));
-    REQUIRE(cph_dialog_turn(&d, &src, 0, NULL, &sk, &r) == CPH_OK);
+    REQUIRE(cph_dialog_turn(&d, &src, 0, &g_ctx_known, &sk, &r) == CPH_OK);
     CHECK(r.llm_called);
     CHECK(!r.tts_called);
     CHECK_EQ(r.canned, CPH_CANNED_BROKEN);
@@ -650,7 +653,7 @@ static void test_dialog_fallbacks(void)
     d = dialog();
     src = cph_mem_audio_source(&mem, g_pcm, sizeof(g_pcm));
     sk = sink();
-    REQUIRE(cph_dialog_turn(&d, &src, 0, NULL, &sk, &r) == CPH_OK);
+    REQUIRE(cph_dialog_turn(&d, &src, 0, &g_ctx_known, &sk, &r) == CPH_OK);
     CHECK_EQ(r.canned, CPH_CANNED_NO_VOICE);
     CHECK_EQ(r.reply->mood, CPH_MOOD_HAPPY);
     CHECK_EQ(r.reply->plan_len, 1);
@@ -661,7 +664,7 @@ static void test_dialog_fallbacks(void)
     harness_setup();
     d = dialog();
     src = cph_mem_audio_source(&mem, g_pcm, sizeof(g_pcm));
-    REQUIRE(cph_dialog_turn(&d, &src, 0, NULL, &sk, &r) == CPH_OK);
+    REQUIRE(cph_dialog_turn(&d, &src, 0, &g_ctx_known, &sk, &r) == CPH_OK);
     CHECK_EQ(r.canned, CPH_CANNED_NONE);
     CHECK(!r.tts_called);
     CHECK_EQ(r.reply->sfx, CPH_SFX_PURR);
@@ -807,7 +810,7 @@ static void test_dialog_live_session(void)
     d = live_dialog();
     a = live_audio(&ls);
     sk = sink();
-    REQUIRE(cph_dialog_turn_live(&d, &a, NULL, &sk, &r) == CPH_OK);
+    REQUIRE(cph_dialog_turn_live(&d, &a, &g_ctx_known, &sk, &r) == CPH_OK);
     CHECK_EQ(r.stt_path, CPH_STT_PATH_LIVE);
     CHECK_STR(r.stt.text, "Привет, робот!");
     CHECK_EQ(r.canned, CPH_CANNED_NONE);
@@ -863,7 +866,7 @@ static void test_dialog_live_drop_reconnect_and_rest(void)
     d = live_dialog();
     a = live_audio(&ls);
     sk = sink();
-    REQUIRE(cph_dialog_turn_live(&d, &a, NULL, &sk, &r) == CPH_OK);
+    REQUIRE(cph_dialog_turn_live(&d, &a, &g_ctx_known, &sk, &r) == CPH_OK);
     CHECK_EQ(r.live_reconnects, 1);
     CHECK_EQ(r.stt_path, CPH_STT_PATH_LIVE_RECONNECTED);
     CHECK_STR(r.stt.text, "робот!");
@@ -892,7 +895,7 @@ static void test_dialog_live_drop_reconnect_and_rest(void)
         g_srv.nevents = 2;
         d = live_dialog();
         a = live_audio(&ls);
-        REQUIRE(cph_dialog_turn_live(&d, &a, NULL, &sk, &r) == CPH_OK);
+        REQUIRE(cph_dialog_turn_live(&d, &a, &g_ctx_known, &sk, &r) == CPH_OK);
         CHECK_EQ(r.stt_path, CPH_STT_PATH_REST_FALLBACK);
         CHECK_STR(r.stt.text, "Привет, робот! Как дела?");
         CHECK_EQ(g_net.body_lens[0], 44 + sizeof(g_pcm)); /* the whole utterance went to REST */
@@ -911,7 +914,7 @@ static void test_dialog_live_drop_reconnect_and_rest(void)
     g_srv.connect_failures = 2;
     d = live_dialog();
     a = live_audio(&ls);
-    REQUIRE(cph_dialog_turn_live(&d, &a, NULL, &sk, &r) == CPH_OK);
+    REQUIRE(cph_dialog_turn_live(&d, &a, &g_ctx_known, &sk, &r) == CPH_OK);
     CHECK_EQ(g_srv.connects, 2);
     CHECK_EQ(r.stt_path, CPH_STT_PATH_REST_FALLBACK);
     CHECK(r.llm_called);
@@ -925,7 +928,7 @@ static void test_dialog_live_drop_reconnect_and_rest(void)
     g_srv.handshake_override = "HTTP/1.1 401 Unauthorized\r\n\r\n";
     d = live_dialog();
     a = live_audio(&ls);
-    REQUIRE(cph_dialog_turn_live(&d, &a, NULL, &sk, &r) == CPH_OK);
+    REQUIRE(cph_dialog_turn_live(&d, &a, &g_ctx_known, &sk, &r) == CPH_OK);
     CHECK_EQ(r.canned, CPH_CANNED_NOT_HEARD);
     CHECK(!r.llm_called);
 }
@@ -1161,7 +1164,7 @@ static void test_live_long_results(void)
         d = live_dialog();
         a = live_audio(&ls);
         sk = sink();
-        REQUIRE(cph_dialog_turn_live(&d, &a, NULL, &sk, &r) == CPH_OK);
+        REQUIRE(cph_dialog_turn_live(&d, &a, &g_ctx_known, &sk, &r) == CPH_OK);
         CHECK_EQ(r.stt_path, CPH_STT_PATH_REST_FALLBACK);
         CHECK_STR(r.stt.text, "Привет, робот! Как дела?");
         CHECK_EQ(g_srv.connects, 1);
@@ -1235,7 +1238,7 @@ static void test_live_audio_during_connect(void)
     a.keep = g_keep;
     a.keep_cap = sizeof(g_keep);
     sk = sink();
-    REQUIRE(cph_dialog_turn_live(&d, &a, NULL, &sk, &r) == CPH_OK);
+    REQUIRE(cph_dialog_turn_live(&d, &a, &g_ctx_known, &sk, &r) == CPH_OK);
     CHECK_EQ(r.stt_path, CPH_STT_PATH_LIVE);
     CHECK_EQ(g_srv.audio_bytes, sizeof(g_pcm));
     CHECK(memcmp(g_srv.audio, g_pcm, sizeof(g_pcm)) == 0); /* starts with the first sample */
@@ -1264,7 +1267,7 @@ static void test_dialog_internal_error_is_broken(void)
     d.llm = &dead;
     src = cph_mem_audio_source(&mem, g_pcm, sizeof(g_pcm));
     sk = sink();
-    REQUIRE(cph_dialog_turn(&d, &src, 0, NULL, &sk, &r) == CPH_OK);
+    REQUIRE(cph_dialog_turn(&d, &src, 0, &g_ctx_known, &sk, &r) == CPH_OK);
     CHECK_STR(r.stt.text, "Привет, робот! Как дела?");
     CHECK_EQ(r.canned, CPH_CANNED_BROKEN);
 }
@@ -1272,6 +1275,7 @@ static void test_dialog_internal_error_is_broken(void)
 int main(void)
 {
     heap_meter_install();
+    g_ctx_known = cph_context_default();
     RUN(test_wav);
     RUN(test_stt_request_and_success);
     RUN(test_stt_responses_and_chain);

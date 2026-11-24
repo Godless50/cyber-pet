@@ -196,6 +196,38 @@ bool cph_ascii_ieq_n(const char *a, size_t alen, const char *b)
 /* ---- JSON scanning ---- */
 
 /* Scans from t[0] == '{' to the matching '}'. Returns the object length or 0 if unbalanced. */
+/* Length of the balanced [...] value starting at t[0] (strings respected), 0 if it never closes. */
+static size_t balanced_array_len(const char *t, size_t len)
+{
+    size_t i;
+    unsigned depth = 0;
+    bool in_str = false;
+    for (i = 0; i < len; i++) {
+        char c = t[i];
+        if (in_str) {
+            if (c == '\\') {
+                i++;
+            } else if (c == '"') {
+                in_str = false;
+            }
+            continue;
+        }
+        if (c == '"') {
+            in_str = true;
+        } else if (c == '{' || c == '[') {
+            depth++;
+        } else if (c == '}' || c == ']') {
+            if (depth == 0) {
+                return 0;
+            }
+            if (--depth == 0) {
+                return i + 1;
+            }
+        }
+    }
+    return 0;
+}
+
 static size_t balanced_object_len(const char *t, size_t len)
 {
     size_t i;
@@ -276,40 +308,72 @@ static bool only_ws(const char *t, size_t len)
     return true;
 }
 
-cJSON *cph_json_parse_object_in_text(const char *t, size_t len, bool *wrapped, bool *too_complex)
+/* true when the candidate at t[i..i+olen) is surrounded by other text (not the whole document) */
+static bool is_wrapped(const char *t, size_t i, size_t olen, size_t len)
 {
-    size_t i;
+    return !(only_ws(t, i) && only_ws(t + i + olen, len - i - olen));
+}
+
+/*
+ * Extraction repair (review M2): only objects that START at a top-level position of the text are
+ * candidates - the scan never looks inside the span of an earlier candidate (balanced braces, strings
+ * respected), so an object nested in a broken outer document (e.g. a `thought` object inside a document
+ * with a trailing comma) can never be taken for the reply. *sole: the accepted object is the only
+ * top-level JSON value in the text (no other '{' / '[' outside its span); the contract releases motions
+ * from an extracted object only when it is sole.
+ */
+cJSON *cph_json_parse_object_in_text(const char *t, size_t len, bool *wrapped, bool *too_complex, bool *sole)
+{
+    size_t i = 0;
     unsigned candidates = 0;
+    bool other_value = false;
     *wrapped = false;
     *too_complex = false;
+    *sole = false;
     if (t == NULL) {
         return NULL;
     }
-    for (i = 0; i < len && candidates < 8u; i++) {
+    while (i < len && candidates < 8u) {
         size_t olen;
         cJSON *root;
+        if (t[i] == '[') {
+            size_t alen = balanced_array_len(t + i, len - i);
+            other_value = true;
+            if (alen == 0) {
+                return NULL; /* unbalanced: everything after it is inside its span */
+            }
+            i += alen;
+            continue;
+        }
         if (t[i] != '{') {
+            i++;
             continue;
         }
         candidates++;
         olen = balanced_object_len(t + i, len - i);
         if (olen == 0) {
-            continue;
+            return NULL; /* unbalanced: the rest of the text lies inside this candidate */
         }
         if (!cph_json_within_limits(t + i, olen, CPH_JSON_MAX_DEPTH, CPH_JSON_MAX_VALUES)) {
             *too_complex = true;
+            other_value = true;
+            i += olen; /* skip its whole span */
             continue;
         }
         root = cJSON_ParseWithLengthOpts(t + i, olen, NULL, 0);
-        if (root == NULL) {
-            continue;
-        }
-        if (!cJSON_IsObject(root)) {
+        if (root == NULL || !cJSON_IsObject(root) ||
+            (is_wrapped(t, i, olen, len) && cJSON_GetObjectItemCaseSensitive(root, "speech_ru") == NULL)) {
+            /* not an object, or (in surrounding text) an object that is not a reply at all (an example /
+             * decoy without speech_ru): skipped together with its whole span */
             cJSON_Delete(root);
+            other_value = true;
+            i += olen;
             continue;
         }
         *wrapped = !(only_ws(t, i) && only_ws(t + i + olen, len - i - olen));
         *too_complex = false;
+        *sole = !other_value && memchr(t + i + olen, '{', len - i - olen) == NULL &&
+                memchr(t + i + olen, '[', len - i - olen) == NULL;
         return root;
     }
     return NULL;

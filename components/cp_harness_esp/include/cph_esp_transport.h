@@ -9,9 +9,10 @@
  * esp-tls SO_RCVTIMEO stayed at the whole budget); and a connection cut mid-body could pass as success.
  * cph_http1 fixes all three explicitly (see cph_http1.h):
  *   - every status line is returned as http_status + body (401, 429, 5xx); no redirects, no auth retry;
- *   - one deadline per call: every socket wait gets min(remaining, slice_ms) and cph_esp_stream bounds
- *     the mbedTLS read / write inside a ready socket by SO_RCVTIMEO / SO_SNDTIMEO = slice, so post()
- *     returns at most about 2 x slice_ms after req->timeout_ms;
+ *   - one deadline per call: every socket wait gets min(remaining, slice_ms); cph_esp_stream keeps the
+ *     socket non-blocking (mbedTLS never waits on the network inside a call) and bounds DNS, TCP connect
+ *     and the TLS handshake by the deadline (see cph_esp_stream.h), so post() returns at most one slice
+ *     plus one mbedTLS operation's CPU time after req->timeout_ms (callback time excluded, cph_http1.h);
  *   - Content-Length / chunked / close-delimited framing; an incomplete body is CPH_TR_IO and the
  *     connection is dropped;
  *   - keep-alive: one connection per scheme://host:port in `connections` slots (LRU), reused only after

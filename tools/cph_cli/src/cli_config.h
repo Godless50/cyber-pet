@@ -27,6 +27,7 @@ typedef struct {
     uint32_t breaker_cooldown_ms;
     char *persona; /* NULL = default */
     cph_context_t ctx;
+    bool has_context; /* false: no "context" section -> the robot state is unknown, motions withheld */
     const char *facts[CPH_MEMORY_FACTS_MAX];
     /* speech (optional sections "stt", "stt_live", "tts") */
     bool has_stt, has_live, has_tts;

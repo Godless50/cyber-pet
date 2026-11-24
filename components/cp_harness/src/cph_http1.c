@@ -9,6 +9,7 @@ void cph_http1_cfg_defaults(cph_http1_cfg_t *cfg)
     cfg->slice_ms = 100;
     cfg->connect_timeout_ms = 8000;
     cfg->keep_alive = true;
+    cfg->max_idle_ms = 4000;
     cfg->user_agent = "cyberpet-harness/1";
 }
 
@@ -39,7 +40,7 @@ cph_status_t cph_http1_init(cph_http1_t *c, const cph_http1_cfg_t *cfg, cph_stre
         cph_http1_cfg_defaults(&c->cfg);
     }
     if (c->cfg.slice_ms < 50 || c->cfg.slice_ms > 2000 || c->cfg.connect_timeout_ms < 500 ||
-        c->cfg.connect_timeout_ms > 60000 || !ua_ok(c->cfg.user_agent)) {
+        c->cfg.connect_timeout_ms > 60000 || c->cfg.max_idle_ms > 600000 || !ua_ok(c->cfg.user_agent)) {
         return CPH_ERR_CONFIG;
     }
     c->stream = stream;
@@ -170,6 +171,7 @@ typedef struct {
     uint32_t last_rx;  /* time of the last received byte (or of the end of the request) */
     bool got_any;      /* a response byte arrived */
     bool eof;          /* the peer closed the connection */
+    uint32_t cb_ms;    /* time spent inside on_chunk (not counted against timeout / stall) */
     size_t head_bytes; /* response head bytes so far */
     /* response head */
     int status;
@@ -177,6 +179,7 @@ typedef struct {
     bool conn_close;
     bool chunked;
     bool has_cl;
+    bool has_te;
     uint64_t cl;
 } call_t;
 
@@ -187,7 +190,7 @@ static uint32_t now_ms(const cph_http1_t *c)
 
 static uint32_t left_ms(const call_t *k)
 {
-    int32_t d = (int32_t)(k->deadline - now_ms(k->c));
+    int32_t d = (int32_t)(k->deadline + k->cb_ms - now_ms(k->c)); /* callback time is not network time */
     return d > 0 ? (uint32_t)d : 0u;
 }
 
@@ -241,19 +244,19 @@ static cph_transport_err_t fill(call_t *k)
     cph_http1_t *c = k->c;
     while (c->rx_pos >= c->rx_len) {
         size_t got = 0;
-        uint32_t l = left_ms(k), wait;
+        uint32_t l = left_ms(k), wait, idle;
         cph_stream_err_t e;
+        /* the stall clock counts only time spent waiting on the socket: last_rx is moved forward by the time
+         * on_chunk took (deliver()); a read is always attempted before a stall or deadline is declared */
         if (l == 0) {
-            return CPH_TR_TIMEOUT;
+            return CPH_TR_TIMEOUT; /* network deadline (callback time excluded) */
         }
+        idle = now_ms(c) - k->last_rx;
         wait = slice_ms(k, l);
         if (k->req->stall_timeout_ms != 0) {
-            uint32_t idle = now_ms(c) - k->last_rx;
-            if (idle >= k->req->stall_timeout_ms) {
-                return CPH_TR_TIMEOUT;
-            }
-            if (k->req->stall_timeout_ms - idle < wait) {
-                wait = k->req->stall_timeout_ms - idle;
+            uint32_t rest = idle < k->req->stall_timeout_ms ? k->req->stall_timeout_ms - idle : 0;
+            if (rest < wait) {
+                wait = rest;
             }
         }
         e = c->stream.read(c->stream.ctx, c->rx, sizeof(c->rx), &got, wait);
@@ -265,6 +268,12 @@ static cph_transport_err_t fill(call_t *k)
             return CPH_TR_OK;
         }
         if (e == CPH_ST_TIMEOUT || (e == CPH_ST_OK && got == 0)) {
+            if (left_ms(k) == 0) {
+                return CPH_TR_TIMEOUT;
+            }
+            if (k->req->stall_timeout_ms != 0 && now_ms(c) - k->last_rx >= k->req->stall_timeout_ms) {
+                return CPH_TR_TIMEOUT;
+            }
             continue;
         }
         if (e == CPH_ST_CLOSED) {
@@ -356,8 +365,8 @@ static cph_transport_err_t header_line(call_t *k, char *line)
     char *colon = strchr(line, ':');
     char *v;
     size_t vl;
-    if (colon == NULL || colon == line) {
-        return CPH_TR_IO;
+    if (colon == NULL || colon == line || colon[-1] == ' ' || colon[-1] == '\t') {
+        return CPH_TR_IO; /* RFC 9112 5.1: no whitespace between the field name and the colon -> reject */
     }
     *colon = '\0';
     v = colon + 1;
@@ -376,9 +385,12 @@ static cph_transport_err_t header_line(call_t *k, char *line)
         k->has_cl = true;
         k->cl = n;
     } else if (ieq(line, "transfer-encoding")) {
-        if (!has_token(v, "chunked")) {
-            return CPH_TR_IO; /* only chunked is supported */
+        /* we send no TE / Accept-Encoding: the only acceptable coding is exactly "chunked" (no gzip, no
+         * list, no second Transfer-Encoding header) */
+        if (k->has_te || !ieq(v, "chunked")) {
+            return CPH_TR_IO;
         }
+        k->has_te = true;
         k->chunked = true;
     } else if (ieq(line, "connection")) {
         if (has_token(v, "close")) {
@@ -412,6 +424,7 @@ static cph_transport_err_t read_head(call_t *k)
         k->conn_close = false;
         k->chunked = false;
         k->has_cl = false;
+        k->has_te = false;
         k->cl = 0;
         for (;;) {
             e = read_line(k, &n, &cut);
@@ -445,7 +458,12 @@ static cph_transport_err_t deliver(call_t *k, const char *d, size_t n)
 {
     cph_http_response_t *r = k->resp;
     if (r->on_chunk != NULL && k->status >= 200 && k->status <= 299) {
-        if (!r->on_chunk(r->chunk_user, d, n)) {
+        uint32_t t0 = now_ms(k->c), spent;
+        bool go = r->on_chunk(r->chunk_user, d, n);
+        spent = now_ms(k->c) - t0;
+        k->cb_ms += spent;
+        k->last_rx += spent; /* the stall clock does not run while the callback works */
+        if (!go) {
             return CPH_TR_ABORTED;
         }
         r->body_len += n;
@@ -558,7 +576,9 @@ static cph_transport_err_t read_body(call_t *k, bool *reusable)
     }
     if (k->chunked) {
         e = read_chunked(k);
-        *reusable = e == CPH_TR_OK;
+        /* Content-Length together with Transfer-Encoding: chunked framing wins (RFC 9112 6.3), but the
+         * message was ambiguous (smuggling pattern): never reuse that connection */
+        *reusable = e == CPH_TR_OK && !k->has_cl;
         return e;
     }
     if (k->has_cl) {
@@ -663,14 +683,15 @@ static cph_transport_err_t send_body(call_t *k)
     return CPH_TR_OK;
 }
 
-/* One exchange on the (possibly reused) connection. *before_response: failed before any response byte. */
-static cph_transport_err_t exchange(call_t *k, const char *path, bool *before_response, bool *reusable)
+/* One exchange on the (possibly reused) connection. *written: the whole request (head + body) went out -
+ * from then on the server may have processed it, so it is never sent again. */
+static cph_transport_err_t exchange(call_t *k, const char *path, bool *written, bool *reusable)
 {
     cph_http1_t *c = k->c;
     cph_transport_err_t e;
     bool ok;
     size_t hl;
-    *before_response = true;
+    *written = false;
     *reusable = false;
     hl = build_head(c, k->req, path, &ok);
     if (!ok) {
@@ -685,11 +706,11 @@ static cph_transport_err_t exchange(call_t *k, const char *path, bool *before_re
     if (e != CPH_TR_OK) {
         return e;
     }
+    *written = true;
     k->last_rx = now_ms(c); /* the stall clock starts when the request is out */
     k->got_any = false;
     k->head_bytes = 0;
     e = read_head(k);
-    *before_response = !k->got_any;
     if (e != CPH_TR_OK) {
         return e;
     }
@@ -753,8 +774,25 @@ cph_transport_err_t cph_http1_post(cph_http1_t *c, const cph_http_request_t *req
     if (c->connected && (strcmp(c->host, host) != 0 || c->port != port || c->tls != tls)) {
         cph_http1_close(c);
     }
+    if (c->connected) {
+        /* reuse only a connection that is fresh enough and still quiet: an idle connection that the server
+         * closed (EOF / TLS close_notify) or that holds unexpected bytes is replaced BEFORE anything is sent,
+         * so a request is never written to a dead socket and then repeated */
+        size_t got = 0;
+        cph_stream_err_t pe;
+        if (now_ms(c) - c->last_used > c->cfg.max_idle_ms) {
+            c->idle_expired++;
+            cph_http1_close(c);
+        } else {
+            pe = c->stream.read(c->stream.ctx, c->rx, sizeof(c->rx), &got, 0);
+            if (pe != CPH_ST_TIMEOUT && !(pe == CPH_ST_OK && got == 0)) {
+                c->idle_dead++;
+                cph_http1_close(c);
+            }
+        }
+    }
     for (attempt = 0; attempt < 2; attempt++) {
-        bool reused = c->connected, before, reusable = false;
+        bool reused = c->connected, written = false, reusable = false;
         if (!c->connected) {
             uint32_t l = left_ms(&k), ct;
             cph_stream_err_t se;
@@ -785,7 +823,7 @@ cph_transport_err_t cph_http1_post(cph_http1_t *c, const cph_http_request_t *req
         reset_resp(resp);
         k.eof = false;
         k.got_any = false;
-        e = exchange(&k, path, &before, &reusable);
+        e = exchange(&k, path, &written, &reusable);
         if (e == CPH_TR_OK) {
             c->requests_on_conn++;
             if (!reusable) {
@@ -794,10 +832,10 @@ cph_transport_err_t cph_http1_post(cph_http1_t *c, const cph_http_request_t *req
             break;
         }
         cph_http1_close(c); /* every error / timeout / abort: never reuse a half-used connection */
-        if (!(reused && before && (e == CPH_TR_IO) && req->body_read == NULL && left_ms(&k) > 0)) {
-            break;
+        if (!(reused && !written && e == CPH_TR_IO && req->body_read == NULL && left_ms(&k) > 0)) {
+            break; /* after the request was completely written it is never repeated (the server may act on it) */
         }
-        c->stale_retries++; /* idle keep-alive connection closed by the server: one fresh try */
+        c->stale_retries++; /* reused connection broke while the request was being written: one fresh try */
     }
     c->last_used = now_ms(c);
     resp->elapsed_ms = c->last_used - t0;

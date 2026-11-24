@@ -703,6 +703,46 @@ static void test_speech_invisible_chars(void)
     CHECK_EQ(cph_cp_class(0x0436), CPH_CP_KEEP);
 }
 
+/* Review M2: the extraction repair takes only top-level objects, and motions only from a sole value.
+ * Before: the outer document with a trailing comma failed, the scan restarted at the next '{' INSIDE it and
+ * accepted the `thought` object (mood sly + a sly_creep step) - review_harness2/t_nested.c. */
+static void test_extraction_top_level_only(void)
+{
+    static const char nested[] =
+        "{\"speech_ru\":\"Привет!\",\"mood\":\"sad\",\"thought\":{\"speech_ru\":\"Привет!\",\"mood\":\"sly\","
+        "\"motion_plan\":[{\"action\":\"sly_creep\",\"param\":30}]},}";
+    static const char in_string[] = "Вот ответ: \"{\\\"speech_ru\\\":\\\"x\\\"}\" и всё";
+    static const char decoy_then_real[] = "Пример {\"a\":1} и ответ {\"speech_ru\":\"Да\",\"motion_plan\":"
+                                          "[{\"action\":\"pet_wiggle\",\"param\":2,\"duration_ms\":600}]}";
+    static const char sibling[] = "```json\n{\"speech_ru\":\"Да\",\"motion_plan\":[{\"action\":\"pet_wiggle\",\"param\":2,"
+                                  "\"duration_ms\":600}]}\n``` и ещё {\"speech_ru\":\"Нет\"}";
+    static const char array_before[] = "[1,2] {\"speech_ru\":\"Да\",\"motion_plan\":[{\"action\":\"pet_wiggle\",\"param\":2,"
+                                       "\"duration_ms\":600}]}";
+    static const char fenced_sole[] = "```json\n{\"speech_ru\":\"Да\",\"motion_plan\":[{\"action\":\"pet_wiggle\",\"param\":2,"
+                                      "\"duration_ms\":600}]}\n```";
+    cph_contract_limits_t l = cph_contract_limits_default();
+    cph_motion_gate_t g = {false, false};
+    cph_reply_t r;
+    CHECK(cph_contract_parse_gated(nested, strlen(nested), &l, &g, &r) != CPH_CONTRACT_OK);
+    CHECK_EQ(r.plan_len, 0);
+    CHECK(cph_contract_parse(in_string, strlen(in_string), &l, &r) != CPH_CONTRACT_OK);
+    /* a decoy object before the answer: the answer is used, but its motions are withheld */
+    REQUIRE(cph_contract_parse(decoy_then_real, strlen(decoy_then_real), &l, &r) == CPH_CONTRACT_OK);
+    CHECK_STR(r.speech, "Да");
+    CHECK_EQ(r.plan_len, 0);
+    CHECK(r.repairs & CPH_REPAIR_PLAN_WITHHELD);
+    REQUIRE(cph_contract_parse(sibling, strlen(sibling), &l, &r) == CPH_CONTRACT_OK);
+    CHECK_STR(r.speech, "Да");
+    CHECK_EQ(r.plan_len, 0);
+    REQUIRE(cph_contract_parse(array_before, strlen(array_before), &l, &r) == CPH_CONTRACT_OK);
+    CHECK_EQ(r.plan_len, 0);
+    /* the only JSON value, merely fenced: motions released (EXTRACTED repair, no withholding) */
+    REQUIRE(cph_contract_parse(fenced_sole, strlen(fenced_sole), &l, &r) == CPH_CONTRACT_OK);
+    CHECK_EQ(r.plan_len, 1);
+    CHECK(r.repairs & CPH_REPAIR_EXTRACTED);
+    CHECK(!(r.repairs & CPH_REPAIR_PLAN_WITHHELD));
+}
+
 int main(void)
 {
     heap_meter_install();
@@ -722,6 +762,7 @@ int main(void)
     RUN(test_reply_roundtrip);
     RUN(test_motion_gate);
     RUN(test_speech_invisible_chars);
+    RUN(test_extraction_top_level_only);
     RUN(test_oom_paths_do_not_leak);
     CHECK_EQ(heap_meter_live_blocks(), 0);
     return test_summary("test_contract");

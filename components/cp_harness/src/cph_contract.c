@@ -4,6 +4,7 @@
 #include "cJSON.h"
 #include "cp_proto.h"
 #include "cph_contract.h"
+#include "cph_speech_stream.h"
 #include "cph_internal.h"
 #include "cph_utf8.h"
 
@@ -126,6 +127,7 @@ const char *cph_contract_result_name(cph_contract_result_t r)
     case CPH_CONTRACT_TOO_COMPLEX: return "too_complex";
     case CPH_CONTRACT_SYNTAX: return "syntax";
     case CPH_CONTRACT_NO_SPEECH: return "no_speech";
+    case CPH_CONTRACT_NO_MEMORY: return "no_memory";
     case CPH_CONTRACT_BAD_UTF8: return "bad_utf8";
     case CPH_CONTRACT_WRONG_TYPE: return "wrong_type";
     }
@@ -359,7 +361,7 @@ static void parse_plan(const cJSON *plan, const cph_contract_limits_t *lim, cons
 static cph_contract_result_t parse_speech(const cJSON *js, const cph_contract_limits_t *lim, cph_reply_t *out)
 {
     const char *s;
-    size_t len, cut, i, chars = 0;
+    size_t len, cut, chars = 0;
     if (!cJSON_IsString(js)) {
         return js == NULL || cJSON_IsNull(js) ? CPH_CONTRACT_NO_SPEECH : CPH_CONTRACT_WRONG_TYPE;
     }
@@ -368,43 +370,20 @@ static cph_contract_result_t parse_speech(const cJSON *js, const cph_contract_li
     if (!cph_utf8_valid(s, len, NULL)) {
         return CPH_CONTRACT_BAD_UTF8;
     }
-    trim(&s, &len);
-    cut = cph_utf8_clip_pretty(s, len, lim->speech_max_bytes, lim->speech_max_chars);
-    if (cut < len) {
-        out->repairs |= CPH_REPAIR_SPEECH_CLIPPED;
-    }
-    /* clean: control / C1 / line separators -> space, zero-width and bidi controls removed (the streaming
-     * segmenter applies exactly the same rules), then trim spaces at both ends */
     {
-        size_t pos = 0, o = 0;
-        while (pos < cut) {
-            size_t st = pos;
-            uint32_t cp = cph_utf8_next(s, cut, &pos);
-            cph_cp_class_t k = cph_cp_class(cp);
-            if (k == CPH_CP_DROP) {
-                out->repairs |= CPH_REPAIR_SPEECH_CONTROL;
-                continue;
-            }
-            if (k == CPH_CP_SPACE) {
-                if (cp != ' ') {
-                    out->repairs |= CPH_REPAIR_SPEECH_CONTROL;
-                }
-                out->speech[o++] = ' ';
-                continue;
-            }
-            memcpy(out->speech + o, s + st, pos - st);
-            o += pos - st;
+        /* one definition for batch and stream (review M4): clean, then cap the cleaned text, exactly as the
+         * streaming segmenter does (cph_speech_clean runs that segmenter) */
+        bool clipped, control, oom;
+        cut = cph_speech_clean(s, len, lim, out->speech, sizeof(out->speech), &clipped, &control, &oom);
+        if (oom) {
+            return CPH_CONTRACT_NO_MEMORY;
         }
-        while (o > 0 && out->speech[o - 1] == ' ') {
-            o--;
+        if (clipped) {
+            out->repairs |= CPH_REPAIR_SPEECH_CLIPPED;
         }
-        i = 0;
-        while (i < o && out->speech[i] == ' ') {
-            i++;
+        if (control) {
+            out->repairs |= CPH_REPAIR_SPEECH_CONTROL;
         }
-        memmove(out->speech, out->speech + i, o - i);
-        cut = o - i;
-        out->speech[cut] = '\0';
     }
     (void)cph_utf8_valid(out->speech, cut, &chars);
     out->speech_len = (uint16_t)cut;
@@ -542,7 +521,7 @@ cph_contract_result_t cph_contract_parse_gated(const char *text, size_t len, con
                                                const cph_motion_gate_t *gate, cph_reply_t *out)
 {
     cph_contract_limits_t lim;
-    bool wrapped = false, too_complex = false;
+    bool wrapped = false, too_complex = false, sole = false;
     cJSON *root;
     cph_contract_result_t r;
     cph_reply_reset(out);
@@ -553,7 +532,7 @@ cph_contract_result_t cph_contract_parse_gated(const char *text, size_t len, con
     if (memchr(text, '{', len) == NULL) {
         return CPH_CONTRACT_NO_OBJECT;
     }
-    root = cph_json_parse_object_in_text(text, len, &wrapped, &too_complex);
+    root = cph_json_parse_object_in_text(text, len, &wrapped, &too_complex, &sole);
     if (root == NULL) {
         return too_complex ? CPH_CONTRACT_TOO_COMPLEX : CPH_CONTRACT_SYNTAX;
     }
@@ -564,6 +543,12 @@ cph_contract_result_t cph_contract_parse_gated(const char *text, size_t len, con
     cJSON_Delete(root);
     if (r != CPH_CONTRACT_OK) {
         cph_reply_reset(out);
+    } else if (wrapped && !sole && out->plan_len > 0) {
+        /* an object picked out of text that holds other JSON values too: speech / mood may be used, but
+         * nothing that moves the robot is released from an ambiguous document */
+        out->steps_dropped = (uint8_t)(out->steps_dropped + out->plan_len);
+        out->plan_len = 0;
+        out->repairs |= CPH_REPAIR_PLAN_WITHHELD;
     }
     return r;
 }

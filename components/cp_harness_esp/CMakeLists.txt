@@ -4,7 +4,7 @@ idf_component_register(
     SRCS "src/cph_esp_transport.c"
          "src/cph_esp_stream.c"
     INCLUDE_DIRS "include"
-    REQUIRES cp_harness esp-tls
-    PRIV_REQUIRES mbedtls esp_timer esp_hw_support log lwip)
+    REQUIRES cp_harness esp-tls lwip
+    PRIV_REQUIRES mbedtls esp_timer esp_hw_support log freertos)
 target_compile_options(${COMPONENT_LIB} PRIVATE -Wall -Wextra -Werror -Wshadow -Wconversion
                        -Wno-sign-conversion -Wstrict-prototypes -Wmissing-prototypes)

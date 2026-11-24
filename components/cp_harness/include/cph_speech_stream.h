@@ -13,10 +13,12 @@
  *   segments shorter than min_chars are merged with the next one, a sentence longer than max_chars is
  *   cut at its last space. Each segment gets the same treatment as the final validator: leading
  *   whitespace of the whole speech dropped, control characters -> space, valid UTF-8, never cut inside a
- *   code point, the cumulative byte / char caps of cph_contract_limits_t never exceeded (a segment that
- *   would exceed them is held back; the final document decides). Trailing whitespace is never emitted
- *   at the end of a segment - it is carried to the start of the next one, so the concatenation of all
- *   segments equals the validated speech_ru exactly.
+ *   code point. The byte / char caps of cph_contract_limits_t apply to the CLEANED text: when the next
+ *   code point does not fit, the speech is cut at the last space (if that keeps at least half), else at
+ *   the cap, and nothing more is emitted. The contract validator computes speech_ru with this very
+ *   segmenter (cph_speech_clean), so for any document the concatenation of the emitted segments equals
+ *   the validated speech_ru (prefix while streaming, equal at the end). Trailing whitespace is never
+ *   emitted at the end of a segment - it is carried to the start of the next one.
  */
 #ifndef CPH_SPEECH_STREAM_H
 #define CPH_SPEECH_STREAM_H
@@ -92,6 +94,10 @@ typedef struct {
     bool blocked;                /* invalid UTF-8 / caps reached / callback refused: no more segments */
     bool cb_refused;
     size_t out_bytes, out_chars; /* emitted so far */
+    size_t buf_chars;            /* code points in buf */
+    bool space_over;             /* a space did not fit under the caps */
+    bool clipped;                /* the caps cut the speech (CPH_REPAIR_SPEECH_CLIPPED) */
+    bool had_control;            /* control / invisible characters were replaced or removed */
     uint32_t segments;
 } cph_segmenter_t;
 
@@ -100,6 +106,12 @@ void cph_segmenter_init(cph_segmenter_t *g, const cph_segmenter_cfg_t *cfg, cons
 void cph_segmenter_feed(cph_segmenter_t *g, const char *bytes, size_t len);
 /* End of the speech string: emits what is pending (trailing whitespace trimmed). */
 void cph_segmenter_finish(cph_segmenter_t *g);
+
+/* Batch form used by the contract validator: cleans + caps `raw` (valid UTF-8) into out (cap >=
+ * limits.speech_max_bytes + 1, NUL-terminated). Returns the length; *clipped / *control report repairs.
+ * The segmenter state is taken from the cJSON allocator (freed before return); 0 with *oom on failure. */
+size_t cph_speech_clean(const char *raw, size_t len, const cph_contract_limits_t *limits, char *out, size_t cap,
+                        bool *clipped, bool *control, bool *oom);
 
 #ifdef __cplusplus
 }

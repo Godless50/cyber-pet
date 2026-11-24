@@ -44,7 +44,7 @@ bool cph_json_within_limits(const char *t, size_t len, unsigned max_depth, unsig
  * than whitespace surrounds the object. Returns the parsed DOM (caller frees) or NULL;
  * *too_complex is set when at least one candidate failed only on the limits.
  */
-cJSON *cph_json_parse_object_in_text(const char *t, size_t len, bool *wrapped, bool *too_complex);
+cJSON *cph_json_parse_object_in_text(const char *t, size_t len, bool *wrapped, bool *too_complex, bool *sole);
 
 /* Parses a complete JSON document (the provider envelope) within the limits. NULL on failure. */
 cJSON *cph_json_parse_limited(const char *t, size_t len, bool *too_complex);

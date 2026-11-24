@@ -57,6 +57,7 @@ static cph_stream_err_t fh_connect(void *ctx, const char *host, uint16_t port, b
     s->connected = true;
     s->server_closed = false;
     s->cur = NULL;
+    s->junk = NULL;
     s->req_start = s->req_len;
     return CPH_ST_OK;
 }
@@ -113,7 +114,10 @@ static void check_complete(fake_http_t *s)
             s->cur = &s->script[s->next++];
             s->cur_pos = 0;
             s->cur_len = s->cur->len != 0 ? s->cur->len : strlen(s->cur->bytes);
-            if (s->cur->no_answer) {
+            if (s->cur->close_on_request) {
+                s->server_closed = true;
+                s->cur = NULL;
+            } else if (s->cur->no_answer) {
                 s->cur = NULL;
             }
         } else {
@@ -157,6 +161,7 @@ static cph_stream_err_t fh_read(void *ctx, uint8_t *buf, size_t cap, size_t *got
                 if (s->cur->close_after || s->close_idle) {
                     s->server_closed = true;
                 }
+                s->junk = s->cur->after;
                 s->cur = NULL;
             }
             return CPH_ST_OK;
@@ -165,6 +170,16 @@ static cph_stream_err_t fh_read(void *ctx, uint8_t *buf, size_t cap, size_t *got
             s->server_closed = true;
             s->cur = NULL;
         }
+    }
+    if (s->cur == NULL && s->junk != NULL && s->junk[0] != '\0') {
+        size_t n = strlen(s->junk);
+        if (n > cap) {
+            n = cap;
+        }
+        memcpy(buf, s->junk, n);
+        s->junk += n;
+        *got = n;
+        return CPH_ST_OK;
     }
     if (s->server_closed) {
         return CPH_ST_CLOSED;
@@ -182,6 +197,10 @@ static cph_stream_err_t fh_write(void *ctx, const uint8_t *buf, size_t len, size
     *written = 0;
     note_timeout(s, timeout_ms);
     if (!s->connected) {
+        return CPH_ST_IO;
+    }
+    if (s->write_fail_next > 0) {
+        s->write_fail_next--;
         return CPH_ST_IO;
     }
     if (s->write_block) {

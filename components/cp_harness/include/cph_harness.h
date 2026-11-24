@@ -83,6 +83,7 @@ typedef struct {
     uint32_t ttft_ms;     /* request sent -> first model text delta (0 = none) */
     uint32_t ttfs_ms;     /* request sent -> first speech segment delivered (0 = none) */
     uint16_t segments;    /* speech segments delivered during this attempt */
+    uint32_t consumer_ms; /* time spent in on_segment (excluded from latency_ms, timeouts and stall) */
 } cph_attempt_t;
 
 typedef struct {
@@ -148,6 +149,7 @@ typedef struct cph_harness_s {
     char *user_combined; /* scratch2 for adapters */
     size_t facts_dropped;
     bool ctx_lifted, ctx_inhibited; /* robot state of the current ask (action gating) */
+    cph_context_t null_ctx; /* internal: the fail-closed context used when the caller passes NULL */
     char *url;
     char *auth;
     char *req_body;
@@ -167,14 +169,20 @@ typedef struct cph_harness_s {
  *   - an attempt that delivered at least one segment is COMMITTED: no retry and no fallback provider
  *     may replace it (the robot must not say two different answers). If it then fails (stream dies,
  *     stall, invalid / truncated / refused document, or the document disagrees with the incremental
- *     speech) the result is `partial`: reply.speech = what was spoken, neutral mood, no motions, and the
- *     turn is NOT stored in the history;
+ *     speech) the result is `partial`: reply.speech = what was spoken, neutral mood, no motions; the turn
+ *     IS stored in the history as what the robot said: canonical reply JSON + "interrupted": true;
  *   - before the first segment the normal retry -> next provider -> canned chain applies within the
  *     same total deadline;
  *   - on success the concatenation of all delivered segments equals reply.speech (the tail that was
  *     held back during streaming is delivered after validation).
  * on_segment runs inside the transport callback (network task); see cph_dialog.h for how TTS is driven
  * from it. Return false to stop receiving segments (the answer is still completed and validated).
+ * Time bounds: provider timeout_ms / stall_timeout_ms / total_deadline_ms bound the PROVIDER (network
+ * and parsing): time spent inside on_segment is excluded from the transport's deadline and stall clock
+ * (cph_http1, curl transport) and from attempt latency, so a slow consumer never turns a healthy
+ * provider into a timeout or a breaker failure. Before the first segment no consumer time exists, so
+ * the retry / fallback chain sees exactly the provider's time. The consumer bounds itself (TTS deadline,
+ * dialogue turn deadline). ctx NULL: robot state unknown -> treated as motion inhibited (no motions).
  */
 typedef struct {
     bool (*on_segment)(void *user, const char *text, size_t len, uint32_t index);
@@ -199,6 +207,7 @@ typedef struct {
     bool text_overflow;
     bool committed;
     bool user_stopped;
+    uint32_t cb_ms;      /* time spent inside on_segment during the current attempt */
     char spoken[CPH_SPEECH_MAX_BYTES + 1];
     size_t spoken_len;
 } cph_stream_state_t;

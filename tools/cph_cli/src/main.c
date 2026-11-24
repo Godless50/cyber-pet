@@ -253,7 +253,16 @@ static void print_reply(const app_t *a)
         printf("source:   LLM provider=%s\n", a->res.provider_name);
     }
     printf("total:    %u ms\n", (unsigned)a->res.total_ms);
+    if (!a->cfg.has_context) {
+        printf("context:  none in the config -> robot state unknown, motions withheld (add \"context\")\n");
+    }
     print_reply_fields(&a->res.reply);
+}
+
+/* No "context" section in the config: the robot state is unknown -> NULL (the core withholds motions). */
+static const cph_context_t *cli_ctx(const app_t *a)
+{
+    return a->cfg.has_context ? &a->cfg.ctx : NULL;
 }
 
 static int need(bool ok, const char *what)
@@ -285,14 +294,14 @@ static cph_status_t ask_any(app_t *a, const char *text, bool stream, bool quiet)
     cph_stream_callbacks_t cb;
     seg_print_t sp;
     if (!stream) {
-        return cph_harness_ask(&a->h, &a->cfg.ctx, text, strlen(text), &a->res);
+        return cph_harness_ask(&a->h, cli_ctx(a), text, strlen(text), &a->res);
     }
     memset(&cb, 0, sizeof(cb));
     sp.t0 = now_ms();
     sp.quiet = quiet;
     cb.on_segment = print_segment;
     cb.user = &sp;
-    return cph_harness_ask_stream(&a->h, a->stream_state, &a->cfg.ctx, text, strlen(text), &cb, &a->res);
+    return cph_harness_ask_stream(&a->h, a->stream_state, cli_ctx(a), text, strlen(text), &cb, &a->res);
 }
 
 static int cmd_ask(app_t *a, const char *text, bool stream)
@@ -513,8 +522,8 @@ static int cmd_dump(app_t *a, const char *text, bool stream)
     size_t i;
     for (i = 0; a->harness_ok && i < a->cfg.provider_count; i++) {
         const cph_request_t *rq = NULL;
-        cph_status_t st = stream ? cph_harness_build_stream_request(&a->h, i, &a->cfg.ctx, text, strlen(text), &rq)
-                                 : cph_harness_build_request(&a->h, i, &a->cfg.ctx, text, strlen(text), &rq);
+        cph_status_t st = stream ? cph_harness_build_stream_request(&a->h, i, cli_ctx(a), text, strlen(text), &rq)
+                                 : cph_harness_build_request(&a->h, i, cli_ctx(a), text, strlen(text), &rq);
         printf("=== LLM provider %u: %s (%s)\n", (unsigned)i + 1u, a->cfg.providers[i].cfg.name,
                a->cfg.providers[i].adapter->id);
         if (st != CPH_OK) {
@@ -892,13 +901,13 @@ static int run_turn(app_t *a, const audio_file_t *af, const char *out_path, bool
         la.max_utterance_ms = 120000;
         la.on_event = print_event;
         la.event_user = &mic;
-        st = stream ? cph_dialog_turn_live_stream(&d, &la, &a->cfg.ctx, &sk, r)
-                    : cph_dialog_turn_live(&d, &la, &a->cfg.ctx, &sk, r);
+        st = stream ? cph_dialog_turn_live_stream(&d, &la, cli_ctx(a), &sk, r)
+                    : cph_dialog_turn_live(&d, &la, cli_ctx(a), &sk, r);
     } else {
         cph_mem_audio_t mem;
         cph_audio_source_t src = cph_mem_audio_source(&mem, af->pcm, af->len);
-        st = stream ? cph_dialog_turn_stream(&d, &src, 0, &a->cfg.ctx, &sk, r)
-                    : cph_dialog_turn(&d, &src, 0, &a->cfg.ctx, &sk, r);
+        st = stream ? cph_dialog_turn_stream(&d, &src, 0, cli_ctx(a), &sk, r)
+                    : cph_dialog_turn(&d, &src, 0, cli_ctx(a), &sk, r);
     }
     wav_close(&w, a->cfg.tts.format);
     if (st != CPH_OK) {

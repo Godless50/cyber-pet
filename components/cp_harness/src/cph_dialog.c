@@ -65,14 +65,13 @@ static void answer(const cph_dialog_t *d, const cph_context_t *ctx, const char *
     }
 }
 
-static bool speak_segment(void *user, const char *text, size_t len, uint32_t index)
+/* Synthesises one segment into the sink (TTS on the dialogue's own transport). */
+static void synth_segment(cph_dialog_result_t *out, const char *text, size_t len)
 {
-    cph_dialog_result_t *out = (cph_dialog_result_t *)user;
     const cph_dialog_t *d = out->dlg;
     cph_tts_result_t *r = &out->seg_tts;
-    (void)index;
     if (out->tts_dead) {
-        return true; /* keep completing the answer; nothing more is voiced */
+        return;
     }
     out->tts_called = true;
     if (cph_tts_speak_ctx(d->tts, text, len, out->spoken_len > 0 ? out->spoken : NULL, out->sink, r) != CPH_OK) {
@@ -102,7 +101,57 @@ static bool speak_segment(void *user, const char *text, size_t len, uint32_t ind
         out->spoken_len += len;
         out->spoken[out->spoken_len] = '\0';
     }
-    return !out->tts_dead;
+}
+
+/*
+ * on_segment of the streaming turn (runs inside the LLM transport's on_chunk). Scheduling (review H1):
+ *   - the FIRST segment is synthesised right here - it is what the user is waiting for (first sound =
+ *     LLM time to first sentence + TTS first byte). The transport does not count this time against the
+ *     LLM's deadline or stall clock; the LLM data meanwhile waits in the TCP buffers;
+ *   - every later segment only goes into the bounded queue of this turn (out->seg_q) and the callback
+ *     returns at once, so the LLM stream is read at network speed; the queue is spoken by the turn
+ *     itself after the LLM stream ended (finish-reading-then-speak), bounded by the turn deadline.
+ */
+static bool speak_segment(void *user, const char *text, size_t len, uint32_t index)
+{
+    cph_dialog_result_t *out = (cph_dialog_result_t *)user;
+    (void)index;
+    if (out->tts_segments == 0 && out->seg_q_n == 0 && !out->tts_dead) {
+        synth_segment(out, text, len);
+        return true; /* keep receiving: later segments are queued even if this TTS failed */
+    }
+    if (out->seg_q_len + len > sizeof(out->seg_q) - 1u) {
+        out->seg_q_dropped++; /* cannot happen with the speech caps; counted, never silently */
+        return true;
+    }
+    memcpy(out->seg_q + out->seg_q_len, text, len);
+    out->seg_q_len = (uint16_t)(out->seg_q_len + len);
+    out->seg_q[out->seg_q_len] = '\0';
+    if (out->seg_q_n < CPH_DIALOG_SEG_QUEUE) {
+        out->seg_q_end[out->seg_q_n++] = (uint16_t)out->seg_q_len;
+    } else {
+        out->seg_q_end[CPH_DIALOG_SEG_QUEUE - 1u] = (uint16_t)out->seg_q_len; /* merge into the last entry */
+    }
+    return true;
+}
+
+/* Speaks the queued segments after the LLM stream ended, within the turn deadline. */
+static void drain_queue(const cph_dialog_t *d, cph_dialog_result_t *out)
+{
+    uint32_t limit = d->turn_deadline_ms != 0 ? d->turn_deadline_ms : 30000u;
+    size_t i, start = 0;
+    for (i = 0; i < out->seg_q_n; i++) {
+        size_t end = out->seg_q_end[i];
+        if (out->tts_dead) {
+            break;
+        }
+        if (dnow(d) - out->speech_end_ms >= limit) {
+            out->tts_skipped = (uint32_t)(out->seg_q_n - i); /* turn deadline: the rest is not voiced */
+            break;
+        }
+        synth_segment(out, out->seg_q + start, end - start);
+        start = end;
+    }
 }
 
 static void answer_stream(const cph_dialog_t *d, const cph_context_t *ctx, const char *text, size_t len,
@@ -130,6 +179,9 @@ static void answer_stream(const cph_dialog_t *d, const cph_context_t *ctx, const
     out->llm_called = true;
     st = cph_harness_ask_stream(d->llm, d->stream_state, ctx, text, len, &cb, &out->llm);
     out->llm_ms = dnow(d) - t0;
+    if (st == CPH_OK && out->llm.source == CPH_SRC_LLM) {
+        drain_queue(d, out); /* every delivered segment (also of a partial answer) is the robot's answer */
+    }
     if (st != CPH_OK) {
         set_canned(out, st == CPH_ERR_INPUT ? CPH_CANNED_NOT_HEARD : CPH_CANNED_BROKEN);
         return;

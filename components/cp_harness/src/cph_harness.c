@@ -181,12 +181,20 @@ static cph_status_t prepare_input(cph_harness_t *h, const cph_context_t *ctx, co
     }
     memcpy(h->user_text, user_text, len);
     h->user_text[len] = '\0';
+    if (ctx == NULL) {
+        /* fail closed (review M3): no robot state known -> treated as "motion inhibited": the prompt says so
+         * and the gate removes every motion step */
+        cph_context_t *dc = &h->null_ctx;
+        *dc = cph_context_default();
+        dc->motion_inhibited = true;
+        ctx = dc;
+    }
     if (cph_build_dynamic_prompt(h->dynamic_prompt, CPH_DYNAMIC_PROMPT_MAX_BYTES, ctx) == 0) {
         return CPH_ERR_NO_SPACE; /* cannot happen: the block is sized for its worst case (test_prompt) */
     }
     (void)cph_build_people_block(h->people, CPH_PEOPLE_BLOCK_MAX_BYTES, ctx, &h->facts_dropped);
-    h->ctx_lifted = ctx != NULL && ctx->lifted;
-    h->ctx_inhibited = ctx != NULL && ctx->motion_inhibited;
+    h->ctx_lifted = ctx->lifted;
+    h->ctx_inhibited = ctx->motion_inhibited;
     return CPH_OK;
 }
 
@@ -577,7 +585,9 @@ static bool stream_segment(void *user, const char *text, size_t len)
     }
     st->result->segments++;
     if (!st->user_stopped && st->cb != NULL && st->cb->on_segment != NULL) {
+        uint32_t c0 = now_ms(st->h);
         keep = st->cb->on_segment(st->cb->user, text, len, (uint32_t)(st->result->segments - 1u));
+        st->cb_ms += now_ms(st->h) - c0; /* consumer time: not part of the provider's latency */
         if (!keep) {
             st->user_stopped = true;
         }
@@ -639,6 +649,7 @@ static void stream_reset(cph_stream_state_t *st, cph_harness_t *h, const cph_str
     st->text_cap = text_buf_bytes(&h->cfg);
     st->text_overflow = false;
     st->committed = false;
+    st->cb_ms = 0;
     st->spoken_len = 0;
     st->spoken[0] = '\0';
     if (sc.min_chars == 0 && sc.max_chars == 0) {
@@ -767,7 +778,8 @@ static cph_outcome_t run_stream_attempt(cph_harness_t *h, cph_stream_state_t *st
         }
     }
     a->outcome = o;
-    a->latency_ms = now_ms(h) - st->t0;
+    a->latency_ms = now_ms(h) - st->t0 - st->cb_ms; /* provider time; on_segment time excluded */
+    a->consumer_ms = st->cb_ms;
     a->http_status = rs.http_status;
     a->usage = pr.usage;
     memcpy(a->error_type, pr.error_type, sizeof(a->error_type));
@@ -792,6 +804,18 @@ static void finish_partial(cph_harness_t *h, cph_stream_state_t *st, size_t i, u
     (void)cph_utf8_valid(st->spoken, st->spoken_len, &chars);
     out->reply.speech_chars = (uint16_t)chars;
     out->total_ms = now_ms(h) - start;
+    /* review L3: the robot DID say this - the next turn needs it as context. The assistant turn is the
+     * canonical JSON of the partial reply (neutral, no motions) plus "interrupted": true, so the history
+     * stays well-formed JSON in the contract's own shape and the model can see the answer was cut off. */
+    if (st->spoken_len > 0) {
+        size_t jl = cph_reply_to_json(&out->reply, h->text, text_buf_bytes(&h->cfg));
+        static const char mark[] = ",\"interrupted\":true}";
+        if (jl > 1 && h->text[jl - 1] == '}' && jl - 1 + sizeof(mark) <= text_buf_bytes(&h->cfg)) {
+            memcpy(h->text + jl - 1, mark, sizeof(mark));
+            jl = jl - 1 + sizeof(mark) - 1;
+            (void)cph_history_push(&h->history, h->user_text, strlen(h->user_text), h->text, jl);
+        }
+    }
 }
 
 cph_status_t cph_harness_ask_stream(cph_harness_t *h, cph_stream_state_t *st, const cph_context_t *ctx,

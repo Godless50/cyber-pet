@@ -240,15 +240,18 @@ static void read_small_file(const char *path, char *buf, size_t cap)
 }
 
 /*
- * Response parser for curl's stdout: header block(s) (dump-header "-") followed by the body.
- * 1xx blocks are skipped; the first final status block is parsed for the status and Retry-After.
+ * Response parser. Headers and body come on SEPARATE pipes (review L6): curl's dump-header goes to fd 3,
+ * the decoded body to stdout, so chunked trailers (also written to dump-header) can never land in the
+ * body. 1xx blocks are skipped; the first final status block gives the status and Retry-After; anything
+ * on the header pipe after it (trailers) is ignored. cb_ms: time spent in on_chunk (not network time).
  */
 typedef struct {
     char hdr[16384];
     size_t hlen;
-    bool in_body;
+    bool in_body;   /* the final header block was parsed */
     cph_http_response_t *resp;
     bool aborted;
+    uint32_t cb_ms;
 } outparse_t;
 
 static void parse_header_block(outparse_t *o, size_t block_len)
@@ -281,7 +284,10 @@ static void body_bytes(outparse_t *o, const char *d, size_t n)
         return;
     }
     if (r->on_chunk != NULL && r->http_status >= 200 && r->http_status <= 299) {
-        if (!r->on_chunk(r->chunk_user, d, n)) {
+        uint32_t c0 = mono_now(NULL);
+        bool go = r->on_chunk(r->chunk_user, d, n);
+        o->cb_ms += mono_now(NULL) - c0;
+        if (!go) {
             o->aborted = true;
             return;
         }
@@ -299,12 +305,12 @@ static void body_bytes(outparse_t *o, const char *d, size_t n)
     }
 }
 
-static void out_feed(outparse_t *o, const char *d, size_t n)
+static void hdr_feed(outparse_t *o, const char *d, size_t n)
 {
     while (n > 0 && !o->in_body) {
         char *term;
         size_t take = n < sizeof(o->hdr) - 1 - o->hlen ? n : sizeof(o->hdr) - 1 - o->hlen;
-        if (take == 0) { /* absurd header size: treat the rest as body */
+        if (take == 0) { /* absurd header size: stop parsing headers, the status stays as parsed */
             o->in_body = true;
             break;
         }
@@ -324,13 +330,9 @@ static void out_feed(outparse_t *o, const char *d, size_t n)
                 o->hdr[o->hlen] = '\0';
                 continue;
             }
-            o->in_body = true;
-            body_bytes(o, o->hdr + block, rest);
+            o->in_body = true; /* anything after the final block (trailers) is ignored */
             o->hlen = 0;
         }
-    }
-    if (n > 0 && o->in_body) {
-        body_bytes(o, d, n);
     }
 }
 
@@ -340,11 +342,12 @@ static cph_transport_err_t curl_post(void *ctx, const cph_http_request_t *req, c
     char dir[512], body_path[600], err_path[600];
     size_t i;
     cfgbuf_t cfg;
-    int in_pipe[2] = {-1, -1}, out_pipe[2] = {-1, -1};
+    int in_pipe[2] = {-1, -1}, out_pipe[2] = {-1, -1}, hdr_pipe[2] = {-1, -1};
+    sigset_t fatal_set, old_mask;
     int fd, wstatus = 0, killed = 0;
     pid_t pid;
     uint32_t t0 = mono_now(NULL);
-    uint32_t hard_ms = req->timeout_ms + 2000u;
+    uint32_t hard_ms = req->timeout_ms; /* network time (callback time excluded); curl max-time is a backstop */
     char maxtime[32];
     uint32_t last_data;
     active_call_t *act = NULL;
@@ -352,6 +355,11 @@ static cph_transport_err_t curl_post(void *ctx, const cph_http_request_t *req, c
     outparse_t *opp = (outparse_t *)calloc(1, sizeof(outparse_t));
 
     memset(&cfg, 0, sizeof(cfg));
+    sigemptyset(&fatal_set);
+    sigaddset(&fatal_set, SIGINT);
+    sigaddset(&fatal_set, SIGTERM);
+    sigaddset(&fatal_set, SIGHUP);
+    sigemptyset(&old_mask);
     resp->http_status = 0;
     resp->body_len = 0;
     resp->truncated = false;
@@ -437,40 +445,69 @@ static cph_transport_err_t curl_post(void *ctx, const cph_http_request_t *req, c
             goto cleanup;
         }
     }
-    snprintf(maxtime, sizeof(maxtime), "%u.%03u", (unsigned)(req->timeout_ms / 1000u), (unsigned)(req->timeout_ms % 1000u));
+    /* the network deadline is enforced here (time spent in on_chunk excluded, review H1); curl's own
+     * max-time is only a backstop 10 minutes later, since curl's clock also runs while we are busy in a
+     * callback and do not read its output */
+    snprintf(maxtime, sizeof(maxtime), "%u.%03u", (unsigned)(req->timeout_ms / 1000u + 600u), (unsigned)(req->timeout_ms % 1000u));
+    cb_str(&cfg, "\nconnect-timeout = ");
+    {
+        char ct[32];
+        snprintf(ct, sizeof(ct), "%u.%03u", (unsigned)(req->timeout_ms / 1000u), (unsigned)(req->timeout_ms % 1000u));
+        (void)cb_quoted(&cfg, ct);
+    }
     cb_str(&cfg, "\nmax-time = ");
     (void)cb_quoted(&cfg, maxtime);
-    /* headers and body both on stdout, in that order; no buffering so audio streams through */
-    cb_str(&cfg, "\noutput = \"-\"\ndump-header = \"-\"\nsuppress-connect-headers\nno-buffer\nsilent\nshow-error\n");
+    /* body on stdout, headers on fd 3 (never mixed); no buffering so audio / SSE streams through */
+    cb_str(&cfg, "\noutput = \"-\"\ndump-header = \"/dev/fd/3\"\nsuppress-connect-headers\nno-buffer\nsilent\nshow-error\n");
     if (cfg.oom) {
         resp->err = CPH_TR_NO_MEM;
         goto cleanup;
     }
 
-    if (pipe(in_pipe) != 0 || pipe(out_pipe) != 0) {
+    if (pipe(in_pipe) != 0 || pipe(out_pipe) != 0 || pipe(hdr_pipe) != 0) {
         resp->err = CPH_TR_IO;
         goto cleanup;
     }
+    /* signals blocked while the pid is being recorded (and below while it is reaped and cleared): the
+     * handler never kills a pid that was already reaped and possibly reused (review L6) */
+    sigprocmask(SIG_BLOCK, &fatal_set, &old_mask);
     pid = fork();
     if (pid < 0) {
+        sigprocmask(SIG_SETMASK, &old_mask, NULL);
         resp->err = CPH_TR_IO;
         goto cleanup;
     }
     if (pid > 0) {
         act->pid = pid;
+        sigprocmask(SIG_SETMASK, &old_mask, NULL);
     }
     if (pid == 0) {
         int efd = open(err_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        sigprocmask(SIG_SETMASK, &old_mask, NULL);
+        signal(SIGINT, SIG_DFL);
+        signal(SIGTERM, SIG_DFL);
+        signal(SIGHUP, SIG_DFL);
         dup2(in_pipe[0], STDIN_FILENO);
         dup2(out_pipe[1], STDOUT_FILENO);
         if (efd >= 0) {
             dup2(efd, STDERR_FILENO);
             close(efd);
         }
-        close(in_pipe[0]);
-        close(in_pipe[1]);
-        close(out_pipe[0]);
-        close(out_pipe[1]);
+        {
+            /* fd 3 = header pipe; moved out of the way first so closing the other pipe ends (any of which
+             * may itself be fd 3) cannot close it */
+            int hfd = fcntl(hdr_pipe[1], F_DUPFD, 10);
+            close(hdr_pipe[0]);
+            close(hdr_pipe[1]);
+            close(in_pipe[0]);
+            close(in_pipe[1]);
+            close(out_pipe[0]);
+            close(out_pipe[1]);
+            if (hfd < 0 || dup2(hfd, 3) != 3) {
+                _exit(126);
+            }
+            close(hfd);
+        }
         {
             char *const argv[] = {(char *)t->curl_path, (char *)"-q", (char *)"-K", (char *)"-", NULL};
             execvp(t->curl_path, argv);
@@ -481,6 +518,8 @@ static cph_transport_err_t curl_post(void *ctx, const cph_http_request_t *req, c
     in_pipe[0] = -1;
     close(out_pipe[1]);
     out_pipe[1] = -1;
+    close(hdr_pipe[1]);
+    hdr_pipe[1] = -1;
     {
         struct sigaction sa, old;
         memset(&sa, 0, sizeof(sa));
@@ -495,9 +534,9 @@ static cph_transport_err_t curl_post(void *ctx, const cph_http_request_t *req, c
 
     last_data = mono_now(NULL);
     for (;;) {
-        struct pollfd pfd;
-        uint32_t now = mono_now(NULL), el = now - t0, wait;
-        int pr;
+        struct pollfd pfd[2];
+        uint32_t now = mono_now(NULL), el = now - t0 - opp->cb_ms, wait;
+        int pr, nf = 0;
         if (el >= hard_ms) {
             kill(pid, SIGKILL);
             killed = 1;
@@ -505,7 +544,7 @@ static cph_transport_err_t curl_post(void *ctx, const cph_http_request_t *req, c
         }
         wait = hard_ms - el;
         if (req->stall_timeout_ms != 0) {
-            /* stall: no byte from curl for this long (streamed responses) */
+            /* stall: no byte from curl for this long while WAITING (callback time excluded) */
             uint32_t idle = now - last_data;
             if (idle >= req->stall_timeout_ms) {
                 kill(pid, SIGKILL);
@@ -516,34 +555,66 @@ static cph_transport_err_t curl_post(void *ctx, const cph_http_request_t *req, c
                 wait = req->stall_timeout_ms - idle;
             }
         }
-        pfd.fd = out_pipe[0];
-        pfd.events = POLLIN;
-        pfd.revents = 0;
-        pr = poll(&pfd, 1, (int)wait);
+        if (hdr_pipe[0] >= 0) {
+            pfd[nf].fd = hdr_pipe[0];
+            pfd[nf].events = POLLIN;
+            pfd[nf].revents = 0;
+            nf++;
+        }
+        /* the body is consumed only once the final status is known (curl writes the headers first) */
+        if (out_pipe[0] >= 0 && (opp->in_body || hdr_pipe[0] < 0)) {
+            pfd[nf].fd = out_pipe[0];
+            pfd[nf].events = POLLIN;
+            pfd[nf].revents = 0;
+            nf++;
+        }
+        if (nf == 0) {
+            break;
+        }
+        pr = poll(pfd, (nfds_t)nf, (int)wait);
         if (pr < 0 && errno == EINTR) {
             continue;
         }
         if (pr <= 0) {
             continue;
         }
-        {
+        for (i = 0; i < (size_t)nf; i++) {
             char tmp[4096];
-            ssize_t n = read(out_pipe[0], tmp, sizeof(tmp));
+            ssize_t n;
+            if (pfd[i].revents == 0) {
+                continue;
+            }
+            n = read(pfd[i].fd, tmp, sizeof(tmp));
             if (n <= 0) {
-                break;
+                if (pfd[i].fd == hdr_pipe[0]) {
+                    close(hdr_pipe[0]);
+                    hdr_pipe[0] = -1;
+                } else {
+                    close(out_pipe[0]);
+                    out_pipe[0] = -1;
+                }
+                continue;
             }
             last_data = mono_now(NULL);
-            out_feed(opp, tmp, (size_t)n);
-            if (opp->aborted) {
-                kill(pid, SIGKILL);
-                break;
+            if (pfd[i].fd == hdr_pipe[0]) {
+                hdr_feed(opp, tmp, (size_t)n);
+            } else {
+                uint32_t before = opp->cb_ms;
+                body_bytes(opp, tmp, (size_t)n);
+                last_data += opp->cb_ms - before; /* the stall clock does not run during the callback */
             }
         }
+        if (opp->aborted) {
+            kill(pid, SIGKILL);
+            break;
+        }
     }
+    sigprocmask(SIG_BLOCK, &fatal_set, &old_mask);
     while (waitpid(pid, &wstatus, 0) < 0 && errno == EINTR) {
     }
-    resp->elapsed_ms = mono_now(NULL) - t0;
     act->pid = 0;
+    sigprocmask(SIG_SETMASK, &old_mask, NULL);
+    resp->elapsed_ms = mono_now(NULL) - t0;
     if (opp->aborted) {
         resp->err = CPH_TR_ABORTED;
     } else if (killed) {
@@ -577,6 +648,12 @@ cleanup:
     }
     if (out_pipe[1] >= 0) {
         close(out_pipe[1]);
+    }
+    if (hdr_pipe[0] >= 0) {
+        close(hdr_pipe[0]);
+    }
+    if (hdr_pipe[1] >= 0) {
+        close(hdr_pipe[1]);
     }
     unlink(body_path);
     unlink(err_path);

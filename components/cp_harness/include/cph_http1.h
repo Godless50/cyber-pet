@@ -10,18 +10,25 @@
  *   - Status: every response with a status line is returned as http_status + body (401, 429, 5xx ...);
  *     transport errors are only connect / TLS / timeout / I/O / malformed HTTP. Redirects are never
  *     followed (3xx is just a status), there is no automatic auth retry.
- *   - Timeouts: one deadline = start + req->timeout_ms. Every stream call gets min(remaining, slice_ms)
- *     and the deadline is checked between calls, so post() returns at most one slice (plus whatever the
- *     stream implementation needs to honour its own timeout) after the deadline. connect gets
- *     min(remaining, connect_timeout_ms). req->stall_timeout_ms: no response byte for that long ->
- *     CPH_TR_TIMEOUT (checked between slices).
+ *   - Timeouts: req->timeout_ms bounds NETWORK time: connect, writing, and waiting for response bytes.
+ *     Time spent inside resp->on_chunk is not counted (the deadline moves by it): a slow consumer (e.g. a
+ *     TTS request made from the callback) can not turn a healthy server into a timeout. Every stream call
+ *     gets min(remaining, slice_ms), so post() returns at most one slice (plus what the stream needs to
+ *     honour its own timeout) after the network deadline. connect gets min(remaining,
+ *     connect_timeout_ms). req->stall_timeout_ms: no response byte for that long while WAITING on the
+ *     socket -> CPH_TR_TIMEOUT; buffered bytes are always consumed before a stall is declared, and
+ *     callback time does not count.
  *   - Completeness: Content-Length / chunked (incl. trailers) / close-delimited bodies. A connection
  *     that ends before the body is complete is CPH_TR_IO (never reported as success).
  *   - Reuse: the connection is kept only after a complete response, with keep_alive configured, an
- *     HTTP/1.1 server that did not send "Connection: close", and no truncation / abort / error. Any
- *     error drops it. A request on a reused connection that fails before the first response byte (the
- *     server closed an idle keep-alive connection) is retried once on a new connection when the body is
- *     replayable (req->body, not req->body_read) and time is left.
+ *     HTTP/1.1 server that did not send "Connection: close" or an ambiguous Content-Length +
+ *     Transfer-Encoding pair, and no truncation / abort / error. Any error drops it. Before reuse the
+ *     connection must be younger than max_idle_ms and pass a zero-timeout liveness read (EOF, TLS
+ *     close_notify or unexpected bytes -> a new connection is opened first). A request is repeated on a
+ *     new connection ONLY if the reused connection failed while the request was being written (the
+ *     server can not have a complete request); once fully written it is never sent again.
+ *   - Framing rules: Transfer-Encoding must be exactly "chunked" (anything else, incl. "gzip, chunked",
+ *     is CPH_TR_IO - we send no Accept-Encoding); whitespace between a header name and ':' -> CPH_TR_IO.
  *   - Writes: partial writes are continued from the same offset (TLS stacks require the same buffer
  *     after WANT_WRITE); a request that cannot be written completely before the deadline is
  *     CPH_TR_TIMEOUT and the connection is dropped (the server saw half a request).
@@ -53,6 +60,7 @@ typedef struct {
     uint32_t slice_ms;           /* longest single blocking stream call, default 100 (50..2000) */
     uint32_t connect_timeout_ms; /* cap for connect + TLS handshake, default 8000 */
     bool keep_alive;             /* reuse the connection, default true */
+    uint32_t max_idle_ms;        /* an idle connection older than this is not reused, default 4000 */
     const char *user_agent;      /* default "cyberpet-harness/1" */
 } cph_http1_cfg_t;
 
@@ -67,7 +75,7 @@ typedef struct {
     uint32_t requests_on_conn;
     uint32_t last_used;
     /* statistics */
-    uint32_t connects, reuses, stale_retries;
+    uint32_t connects, reuses, stale_retries, idle_expired, idle_dead;
     /* buffers */
     uint8_t rx[CPH_HTTP1_RX_BYTES];
     size_t rx_pos, rx_len;

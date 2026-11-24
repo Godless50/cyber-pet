@@ -1,5 +1,6 @@
 #include <string.h>
 
+#include "cJSON.h"
 #include "cph_speech_stream.h"
 #include "cph_utf8.h"
 
@@ -330,9 +331,36 @@ static void emit_prefix(cph_segmenter_t *g, size_t end)
     }
     g->out_bytes += seg;
     g->out_chars += chars;
+    g->buf_chars -= chars;
     g->segments++;
     memmove(g->buf, g->buf + seg, g->len - seg);
     g->len -= seg;
+}
+
+/*
+ * The speech cap (review M4: ONE definition for the batch validator and the stream). The text is cleaned
+ * first; the caps apply to the cleaned text. When the next code point does not fit, the speech ends at the
+ * last space of the cleaned text if that keeps at least half of what fits (a word boundary; every
+ * segment the stream already emitted ends right before such a space, so this never cuts into emitted
+ * text), otherwise at the exact cap (mid-word). Nothing after the cut is used.
+ */
+static void clip_at_cap(cph_segmenter_t *g, bool boundary_here)
+{
+    size_t cut = g->len, i;
+    size_t cap_abs = g->out_bytes + g->len;
+    if (!boundary_here) {
+        for (i = g->len; i > 0; i--) {
+            if (g->buf[i - 1] == ' ') {
+                if ((g->out_bytes + i - 1u) * 2u >= cap_abs) {
+                    cut = i - 1u;
+                }
+                break;
+            }
+        }
+    }
+    g->clipped = true;
+    emit_prefix(g, cut);
+    g->blocked = true;
 }
 
 static bool is_closer(const char *b, size_t start, size_t len)
@@ -440,6 +468,7 @@ static void add_cp(cph_segmenter_t *g, const char *cp, size_t n)
     cph_cp_class_t cls = cph_cp_class(code);
     bool newline = code == '\n' || code == 0x2028u || code == 0x2029u;
     if (cls == CPH_CP_DROP) {
+        g->had_control = true;
         return; /* zero-width / bidi controls vanish (as in the validator) */
     }
     if (!g->started) {
@@ -448,9 +477,22 @@ static void add_cp(cph_segmenter_t *g, const char *cp, size_t n)
         }
         g->started = true;
     }
-    if (g->len + n > sizeof(g->buf)) {
-        g->blocked = true;
-        return;
+    if (cls == CPH_CP_SPACE && code != ' ') {
+        g->had_control = true;
+    }
+    {
+        size_t add = cls == CPH_CP_SPACE ? 1u : n;
+        bool fits = g->out_bytes + g->len + add <= g->limits.speech_max_bytes &&
+                    g->out_chars + g->buf_chars + 1u <= g->limits.speech_max_chars && g->len + add <= sizeof(g->buf);
+        if (cls == CPH_CP_SPACE) {
+            if (!fits) {
+                g->space_over = true; /* nothing after it can fit either; trailing spaces are dropped anyway */
+                return;
+            }
+        } else if (g->space_over || !fits) {
+            clip_at_cap(g, g->space_over);
+            return;
+        }
     }
     if (cls == CPH_CP_SPACE) {
         g->buf[g->len++] = ' '; /* same as the final validator */
@@ -458,6 +500,7 @@ static void add_cp(cph_segmenter_t *g, const char *cp, size_t n)
         memcpy(g->buf + g->len, cp, n);
         g->len += n;
     }
+    g->buf_chars++;
     if (g->blocked) {
         return;
     }
@@ -530,4 +573,50 @@ void cph_segmenter_finish(cph_segmenter_t *g)
         g->blocked = true;
     }
     emit_prefix(g, g->len);
+}
+
+typedef struct {
+    char *out;
+    size_t cap, len;
+} clean_sink_t;
+
+static bool clean_collect(void *user, const char *text, size_t len)
+{
+    clean_sink_t *k = (clean_sink_t *)user;
+    if (k->len + len >= k->cap) {
+        return false;
+    }
+    memcpy(k->out + k->len, text, len);
+    k->len += len;
+    k->out[k->len] = '\0';
+    return true;
+}
+
+size_t cph_speech_clean(const char *raw, size_t len, const cph_contract_limits_t *limits, char *out, size_t cap,
+                        bool *clipped, bool *control, bool *oom)
+{
+    cph_segmenter_t *g;
+    clean_sink_t k;
+    *clipped = false;
+    *control = false;
+    *oom = false;
+    if (cap == 0) {
+        return 0;
+    }
+    out[0] = '\0';
+    g = (cph_segmenter_t *)cJSON_malloc(sizeof(*g)); /* ~0.9 KB: kept off the task stack */
+    if (g == NULL) {
+        *oom = true;
+        return 0;
+    }
+    k.out = out;
+    k.cap = cap;
+    k.len = 0;
+    cph_segmenter_init(g, NULL, limits, clean_collect, &k);
+    cph_segmenter_feed(g, raw, len);
+    cph_segmenter_finish(g);
+    *clipped = g->clipped;
+    *control = g->had_control;
+    cJSON_free(g);
+    return k.len;
 }

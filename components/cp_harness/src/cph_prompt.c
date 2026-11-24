@@ -74,6 +74,28 @@ size_t cph_build_static_prompt(char *buf, size_t cap, const char *persona, const
 
 /* Appends a user-controlled string: valid UTF-8 only, control / zero-width / bidi cleaned, '<' '>' -> space,
  * clipped at a code point. */
+/* '<' '>' and code points that render like angle brackets (review L5) */
+static bool is_bracket_like(uint32_t cp)
+{
+    switch (cp) {
+    case '<': case '>':
+    case 0x2039u: case 0x203Au:       /* single guillemets */
+    case 0x2329u: case 0x232Au:       /* angle brackets (technical) */
+    case 0x27E8u: case 0x27E9u:       /* mathematical angle brackets */
+    case 0x27EAu: case 0x27EBu:
+    case 0x2991u: case 0x2992u: case 0x29FCu: case 0x29FDu:
+    case 0x3008u: case 0x3009u: case 0x300Au: case 0x300Bu: /* CJK angle brackets */
+    case 0xFE64u: case 0xFE65u:       /* small less / greater-than */
+    case 0xFF1Cu: case 0xFF1Eu:       /* fullwidth < > */
+    case 0x02C2u: case 0x02C3u:       /* modifier arrowheads */
+    case 0x276Cu: case 0x276Du: case 0x276Eu: case 0x276Fu: case 0x2770u: case 0x2771u:
+    case 0x1438u: case 0x1433u:       /* Canadian syllabics that look like < > */
+        return true;
+    default:
+        return false;
+    }
+}
+
 static void put_sanitised(cph_sbuf_t *b, const char *s, size_t max_bytes)
 {
     size_t len, cut, pos = 0;
@@ -93,7 +115,9 @@ static void put_sanitised(cph_sbuf_t *b, const char *s, size_t max_bytes)
         if (k == CPH_CP_DROP) {
             continue;
         }
-        if (k == CPH_CP_SPACE || cp == '<' || cp == '>') {
+        if (k == CPH_CP_SPACE || is_bracket_like(cp) || cp == '_') {
+            /* angle brackets and their look-alikes, and '_' (the delimiter word is "данные_о_людях"):
+             * untrusted text can neither open / close the data block nor spell its tag */
             cph_sbuf_putc(b, ' ');
         } else {
             cph_sbuf_putn(b, s + st, pos - st);

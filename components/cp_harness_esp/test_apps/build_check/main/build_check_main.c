@@ -37,6 +37,7 @@ typedef struct {
     cph_esp_transport_t tts_transport; /* TTS: a second connection, used while the LLM stream is open */
     cph_esp_stream_t stream;           /* live STT WebSocket */
     cph_stream_state_t stream_state;
+    cph_context_t ctx;                 /* robot state for the turn (lifted, inhibited, battery, ...) */
     cph_stt_t stt;
     cph_tts_t tts;
     cph_stt_stream_t live;
@@ -166,7 +167,11 @@ static void turn_task(void *arg)
         mic.keep_cap = sizeof(a->keep);
         spk.write = speaker_write;
         spk.user = NULL;
-        st = cph_dialog_turn_live_stream(&d, &mic, NULL, &spk, &a->turn);
+        /* the robot state comes from the motor board (S3) in firmware; NULL would mean "unknown" and
+         * withhold every motion (review M3) */
+        a->ctx = cph_context_default();
+        a->ctx.battery_pct = 80;
+        st = cph_dialog_turn_live_stream(&d, &mic, &a->ctx, &spk, &a->turn);
         ESP_LOGI(TAG, "turn: %s, path %s, stt %u ms, llm %u ms, tts ttfb %u ms, end->audio %u ms", cph_status_name(st),
                  cph_stt_path_name(a->turn.stt_path), (unsigned)a->turn.stt_ms, (unsigned)a->turn.llm_ms,
                  (unsigned)a->turn.tts_ttfb_ms, (unsigned)a->turn.end_to_first_audio_ms);

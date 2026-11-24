@@ -11,6 +11,9 @@
 #include "heap_meter.h"
 #include "test_util.h"
 
+/* a known robot state (on the floor, motion allowed); NULL means "unknown" = motion inhibited */
+static cph_context_t g_ctx_known;
+
 /* ---- SSE ---- */
 
 static char g_log[65536];
@@ -632,7 +635,7 @@ static cph_status_t ask_stream(void)
     cb.on_segment = on_seg;
     cb.user = NULL;
     cb.segmenter = cph_segmenter_defaults();
-    return cph_harness_ask_stream(&g_h, &g_st, NULL, "Привет", strlen("Привет"), &cb, &g_res);
+    return cph_harness_ask_stream(&g_h, &g_st, &g_ctx_known, "Привет", strlen("Привет"), &cb, &g_res);
 }
 
 static char g_sse0[16384], g_sse1[16384];
@@ -716,7 +719,20 @@ static void test_ask_stream_commit_matrix(void)
     CHECK_EQ(g_res.reply.plan_len, 0);
     CHECK_EQ(g_res.reply.mood, CPH_MOOD_NEUTRAL);
     CHECK_EQ(g_res.attempts[0].outcome, CPH_OUT_NETWORK);
-    CHECK_EQ(cph_history_count(cph_harness_history(&g_h)), 0);
+    /* review L3: what the robot said is the assistant turn, marked as interrupted */
+    REQUIRE(cph_history_count(cph_harness_history(&g_h)) == 1);
+    {
+        const char *u, *as;
+        size_t ul, al;
+        cJSON *j;
+        REQUIRE(cph_history_get(cph_harness_history(&g_h), 0, &u, &ul, &as, &al));
+        j = cJSON_ParseWithLength(as, al);
+        REQUIRE(j != NULL);
+        CHECK_STR(cJSON_GetObjectItemCaseSensitive(j, "speech_ru")->valuestring, g_spoken);
+        CHECK(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(j, "interrupted")));
+        CHECK_EQ(cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(j, "motion_plan")), 0);
+        cJSON_Delete(j);
+    }
     /* 3. stall after the first segment -> partial; stall before -> fallback */
     x[0].fail_after_bytes = 0;
     x[0].stall_after_bytes = n0 * 3 / 4;
@@ -818,8 +834,9 @@ static void test_ask_stream_commit_matrix(void)
 
 static void test_ask_stream_mismatch(void)
 {
-    /* Forced space cut emits more than the validator keeps when it clips at a sentence end:
-     * the incremental speech disagrees with the final document -> partial, counted. */
+    /* Review M4: this document used to make the stream speak more than the validator kept (raw-text clip
+     * at a sentence end vs. segmenter cap) -> mismatch -> partial. With ONE cap definition the stream and
+     * the validator agree: the answer is complete, clipped, and every spoken byte is in speech_ru. */
     static const char doc[] = "{\"speech_ru\":\"Это первая длинная фраза для проверки. дальше идут слова без точки и без "
                               "конца совсем вообще никогда\",\"mood\":\"happy\"}";
     fake_step_t s[1];
@@ -836,11 +853,123 @@ static void test_ask_stream_mismatch(void)
     cb.user = NULL;
     cb.segmenter.min_chars = 10;
     cb.segmenter.max_chars = 20;
-    REQUIRE(cph_harness_ask_stream(&g_h, &g_st, NULL, "x", 1, &cb, &g_res) == CPH_OK);
-    CHECK(g_res.speech_mismatch);
-    CHECK(g_res.partial);
+    REQUIRE(cph_harness_ask_stream(&g_h, &g_st, &g_ctx_known, "x", 1, &cb, &g_res) == CPH_OK);
+    CHECK(!g_res.speech_mismatch);
+    CHECK(!g_res.partial);
+    CHECK(g_res.reply.repairs & CPH_REPAIR_SPEECH_CLIPPED);
     CHECK_STR(g_res.reply.speech, g_spoken);
-    CHECK_EQ(g_res.reply.plan_len, 0);
+    CHECK(g_res.reply.speech_chars <= 60);
+}
+
+/* Review M4, the reviewer's case E: 250 escaped zero-width spaces before four sentences. Before: the raw
+ * text clip counted the invisible characters, the stream did not -> all four sentences spoken, then
+ * mismatch -> partial, mood / motions lost. */
+static void test_ask_stream_invisible_heavy(void)
+{
+    static char doc[4000], zw[2000];
+    fake_step_t s[1];
+    fake_extra_t x[1];
+    int k;
+    zw[0] = '\0';
+    for (k = 0; k < 250; k++) {
+        strcat(zw, "\\u200b");
+    }
+    snprintf(doc, sizeof(doc), "{\"speech_ru\":\"%sПервое предложение здесь стоит. Второе предложение тоже есть тут. "
+                               "Третье предложение завершает речь. Четвёртое предложение тоже.\",\"mood\":\"happy\","
+                               "\"motion_plan\":[{\"action\":\"pet_wiggle\",\"param\":2,\"duration_ms\":600}]}", zw);
+    memset(s, 0, sizeof(s));
+    memset(x, 0, sizeof(x));
+    (void)anth_sse(g_sse0, sizeof(g_sse0), doc, 40, "end_turn", false);
+    s[0].status = 200;
+    s[0].body = g_sse0;
+    setup(s, 1, x, true, true);
+    REQUIRE(ask_stream() == CPH_OK);
+    CHECK(!g_res.partial);
+    CHECK(!g_res.speech_mismatch);
+    CHECK_STR(g_res.reply.speech, g_spoken);
+    CHECK_EQ(g_seg_count, 4);
+    CHECK_EQ(g_res.reply.plan_len, 1);
+    CHECK_EQ(g_res.reply.mood, CPH_MOOD_HAPPY);
+}
+
+/* Review M4 property (incl. the reviewer's t_seg.c token set): random documents, over-cap and
+ * invisible-character-heavy ones included, random limits and segmenter settings, random feed splits:
+ * the concatenation of the emitted segments is ALWAYS the validated speech_ru. */
+static char g_pcat[2048];
+static size_t g_pcl;
+static cph_segmenter_t g_pseg;
+static bool pseg_cb(void *u, const char *t, size_t n)
+{
+    (void)u;
+    if (g_pcl + n < sizeof(g_pcat)) {
+        memcpy(g_pcat + g_pcl, t, n);
+        g_pcl += n;
+        g_pcat[g_pcl] = '\0';
+    }
+    return true;
+}
+static void pemit(void *u, const char *b, size_t n)
+{
+    (void)u;
+    cph_segmenter_feed(&g_pseg, b, n);
+}
+
+static void test_speech_cap_property(void)
+{
+    static const char *const toks[] = {"Привет", " ", "  ", ".", "!", "?", "\\n", "\\t", "\\u0001", "\\u200b", "\\u00a0",
+                                       "\\u2028", "\\ud83d\\ude00", "т.е.", "3.5", "…", "\\\"", "«", "»", "слово", "ab",
+                                       "\\u0085", "\\u202e", "\\u3000", "\\ufeff", "\\r", "x", "\\u200b\\u200b\\u200b\\u200b",
+                                       " очень длинное слово без конца", "Предложение. "};
+    uint32_t seed = 7;
+    unsigned it, checked = 0, clipped = 0;
+    for (it = 0; it < 60000; it++) {
+        static char speech[6000], doc[6200];
+        size_t k, nt, step, dl;
+        cph_jscan_t js;
+        cph_reply_t r;
+        cph_contract_limits_t lim = cph_contract_limits_default();
+        cph_segmenter_cfg_t sc;
+        speech[0] = '\0';
+        seed = seed * 1103515245u + 12345u;
+        nt = 1 + (seed >> 8) % 120;
+        for (k = 0; k < nt; k++) {
+            seed = seed * 1103515245u + 12345u;
+            strcat(speech, toks[(seed >> 8) % (sizeof(toks) / sizeof(toks[0]))]);
+        }
+        seed = seed * 1103515245u + 12345u;
+        lim.speech_max_chars = (uint16_t)(5 + (seed >> 8) % 300);
+        lim.speech_max_bytes = (uint16_t)(10 + (seed >> 12) % 760);
+        snprintf(doc, sizeof(doc), "{\"speech_ru\":\"%s\",\"mood\":\"happy\"}", speech);
+        dl = strlen(doc);
+        if (cph_contract_parse(doc, dl, &lim, &r) != CPH_CONTRACT_OK) {
+            continue;
+        }
+        checked++;
+        clipped += (r.repairs & CPH_REPAIR_SPEECH_CLIPPED) != 0;
+        seed = seed * 1103515245u + 12345u;
+        sc.min_chars = (uint16_t)(1 + (seed >> 8) % 40);
+        sc.max_chars = (uint16_t)(sc.min_chars + 10 + (seed >> 16) % 150);
+        g_pcl = 0;
+        g_pcat[0] = '\0';
+        cph_segmenter_init(&g_pseg, &sc, &lim, pseg_cb, NULL);
+        cph_jscan_init(&js, pemit, NULL);
+        step = 1 + (seed >> 4) % 9;
+        for (k = 0; k < dl; k += step) {
+            size_t n = dl - k < step ? dl - k : step;
+            cph_jscan_feed(&js, doc + k, n);
+            if (js.speech_done) {
+                break;
+            }
+        }
+        cph_segmenter_finish(&g_pseg);
+        if (g_pcl != r.speech_len || memcmp(g_pcat, r.speech, g_pcl) != 0) {
+            CHECK_STR(g_pcat, r.speech);
+            break;
+        }
+    }
+    printf("    %u documents compared, %u over the cap\n", checked, clipped);
+    CHECK(checked > 20000);
+    CHECK(clipped > 2000);
 }
 
 /* ---- streaming dialogue turn: TTS of sentence 1 while the LLM stream is still open ---- */
@@ -915,7 +1044,7 @@ static void test_dialog_turn_stream(void)
     sk.write = sink_w;
     sk.user = NULL;
     g_sink_bytes = 0;
-    REQUIRE(cph_dialog_turn_stream(&d, &src, 0, NULL, &sk, &g_turn) == CPH_OK);
+    REQUIRE(cph_dialog_turn_stream(&d, &src, 0, &g_ctx_known, &sk, &g_turn) == CPH_OK);
     CHECK_EQ(g_turn.canned, CPH_CANNED_NONE);
     CHECK(g_turn.llm_streamed);
     CHECK(g_turn.tts_segments >= 2);
@@ -941,7 +1070,7 @@ static void test_dialog_turn_stream(void)
     REQUIRE(cph_stt_init(&g_stt, &cph_stt_deepgram, &sc, fake_transport(&g_net), fake_clock(&g_net), 7000) == CPH_OK);
     REQUIRE(cph_tts_init(&g_tts, &cph_tts_elevenlabs, &tc, fake_transport(&g_tts_net), fake_clock(&g_net), 20000) == CPH_OK);
     src = cph_mem_audio_source(&mem, g_pcm, sizeof(g_pcm));
-    REQUIRE(cph_dialog_turn_stream(&d, &src, 0, NULL, &sk, &g_turn) == CPH_OK);
+    REQUIRE(cph_dialog_turn_stream(&d, &src, 0, &g_ctx_known, &sk, &g_turn) == CPH_OK);
     CHECK_EQ(g_turn.canned, CPH_CANNED_NO_VOICE);
     CHECK_EQ(g_tts_net.calls, 1);
     CHECK_EQ(g_turn.reply->mood, CPH_MOOD_HAPPY);
@@ -950,6 +1079,7 @@ static void test_dialog_turn_stream(void)
 int main(void)
 {
     heap_meter_install();
+    g_ctx_known = cph_context_default();
     RUN(test_sse_basics);
     RUN(test_sse_every_split_and_property);
     RUN(test_sse_overflow_and_abort);
@@ -961,6 +1091,8 @@ int main(void)
     RUN(test_ask_stream_success);
     RUN(test_ask_stream_commit_matrix);
     RUN(test_ask_stream_mismatch);
+    RUN(test_ask_stream_invisible_heavy);
+    RUN(test_speech_cap_property);
     RUN(test_dialog_turn_stream);
     CHECK_EQ(heap_meter_live_blocks(), 0);
     free(g_ws);
