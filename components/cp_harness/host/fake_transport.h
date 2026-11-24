@@ -29,6 +29,7 @@ typedef struct {
     const fake_extra_t *extras; /* NULL or one per step */
     size_t step_count;
     size_t calls;
+    size_t uninitialised; /* posts with a request / response not built by the init functions */
     uint32_t now;
     /* captured last request */
     char url[512];

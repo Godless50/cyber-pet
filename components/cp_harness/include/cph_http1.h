@@ -57,6 +57,7 @@ extern "C" {
 #define CPH_HTTP1_POOL_MAX 4u
 
 typedef struct {
+    uint32_t magic; /* CPH_CFG_MAGIC, set by the *_defaults() function (mandatory) */
     uint32_t slice_ms;           /* longest single blocking stream call, default 100 (50..2000) */
     uint32_t connect_timeout_ms; /* cap for connect + TLS handshake, default 8000 */
     bool keep_alive;             /* reuse the connection, default true */

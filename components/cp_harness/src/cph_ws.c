@@ -450,6 +450,12 @@ void cph_ws_set_stream_sink(cph_ws_t *ws, void (*on_data)(void *user, const uint
     cph_ws_parser_set_sink(&ws->parser, on_data, user, max_message);
 }
 
+void cph_ws_set_read_gate(cph_ws_t *ws, bool (*gate)(void *user), void *user)
+{
+    ws->read_gate = gate;
+    ws->gate_user = user;
+}
+
 void cph_ws_abort(cph_ws_t *ws)
 {
     if (ws->state != CPH_WSS_IDLE && ws->state != CPH_WSS_CLOSED) {
@@ -474,10 +480,13 @@ static cph_ws_err_t write_all(cph_ws_t *ws, const uint8_t *d, size_t len, uint32
         if (e == CPH_ST_TIMEOUT && left_ms(ws, deadline) > 0) {
             continue;
         }
-        if (e == CPH_ST_TIMEOUT && len == total && ws->tx_partial == 0) {
-            return CPH_WS_TIMEOUT;
-        }
-        return CPH_WS_IO; /* a half-written frame cannot be recovered */
+        /* review 3 #8: once a write call has been made for this frame, the byte stream (a TLS layer in
+         * particular) may hold part of a record although it reported "nothing written"; a later retry
+         * with another frame / mask would corrupt the stream. A timeout therefore makes the connection
+         * unusable: it is dropped and the error is IO, never a retryable "busy". */
+        (void)total;
+        cph_ws_abort(ws);
+        return CPH_WS_IO;
     }
     return CPH_WS_OK;
 }
@@ -818,6 +827,9 @@ static cph_ws_err_t recv_until(cph_ws_t *ws, cph_ws_message_t *m, uint32_t deadl
             drained++;
         }
         first_read = false;
+        if (ws->read_gate != NULL && !ws->read_gate(ws->gate_user)) {
+            return CPH_WS_TIMEOUT; /* the consumer is full: leave the bytes in the socket */
+        }
         {
             size_t got = 0;
             cph_stream_err_t se = ws->stream.read(ws->stream.ctx, ws->rx, sizeof(ws->rx), &got, left_ms(ws, deadline));

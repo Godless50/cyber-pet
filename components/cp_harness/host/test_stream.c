@@ -223,6 +223,91 @@ static void test_jscan(void)
     CHECK_EQ(g_sp_len, 0);
 }
 
+/* Review 3 #10: the incremental scanner and the batch extraction pick the SAME object. Probe:
+ * `[{"speech_ru":"A"}] {"speech_ru":"B",...}` (before: the scanner spoke "A", the validator took "B").
+ * Differential property: random prefixes / suffixes of arrays (with speech_ru objects inside), scalars,
+ * prose (with braces and quotes), decoy objects (valid without speech_ru, malformed before any speech_ru,
+ * too deep), random feed splits. The emitted bytes equal the speech_ru string of the object the batch
+ * extraction returns (none when it returns none / a non-string). Generator limit (documented): objects
+ * that are malformed only AFTER their speech_ru key, or hold invalid scalars, are not generated - the
+ * scanner commits to a candidate once speech is emitted, the final validator catches those (partial). */
+static void test_jscan_candidates_match_batch(void)
+{
+    static const char *const pre[] = {
+        "[{\"speech_ru\":\"A\"}] ", "[1,2,[3,{\"x\":\"]\"}]] ", "42 ", "true ", "\"str {\" ", "Вот ответ: ",
+        "see {this} ", "He said \"{\" ok ", "{\"thought\":\"x\",\"mood\":\"sad\"} ", "{\"a\":,\"speech_ru\":\"bad\"} ",
+        "{,\"speech_ru\":\"bad2\"} ", "{\"a\" \"b\"} ", "{\"a\":1 \"speech_ru\":\"Z\"} ",
+        "{\"d\":[[[[[[[[[1]]]]]]]]],\"q\":1} ", "```json\n", "{} ", "[] ", "{\"n\":{\"speech_ru\":\"deep\"}} ", "\n",
+        "{\"speech_ru\":\"C\",\"mood\":\"happy\"} ", "]", "}", ""};
+    static const char *const mains[] = {"{\"speech_ru\":\"B\",\"mood\":\"happy\"}",
+                                        "{\"mood\":\"sad\",\"speech_ru\":\"Привет \\\"мир\\\" \\u0442\"}",
+                                        "{\"speech_ru\":7}", "{\"x\":[{\"speech_ru\":\"no\"}],\"speech_ru\":\"да\"}", ""};
+    uint32_t seed = 11;
+    unsigned it, compared = 0, picked = 0, none = 0;
+    /* the probe itself */
+    {
+        cph_jscan_t js;
+        scan_all("[{\"speech_ru\":\"A\"}] {\"speech_ru\":\"B\",\"mood\":\"happy\"}", 1, &js);
+        CHECK_STR(g_sp, "B");
+        CHECK(js.speech_done);
+    }
+    for (it = 0; it < 40000; it++) {
+        static char doc[4000];
+        size_t k, dl, np, step;
+        cph_jscan_t js;
+        bool wrapped, complex, sole;
+        cJSON *root, *sp;
+        doc[0] = '\0';
+        seed = seed * 1103515245u + 12345u;
+        np = (seed >> 8) % 4;
+        for (k = 0; k < np; k++) {
+            seed = seed * 1103515245u + 12345u;
+            strcat(doc, pre[(seed >> 8) % (sizeof(pre) / sizeof(pre[0]))]);
+        }
+        seed = seed * 1103515245u + 12345u;
+        strcat(doc, mains[(seed >> 8) % (sizeof(mains) / sizeof(mains[0]))]);
+        seed = seed * 1103515245u + 12345u;
+        np = (seed >> 8) % 3;
+        for (k = 0; k < np; k++) {
+            seed = seed * 1103515245u + 12345u;
+            strcat(doc, " ");
+            strcat(doc, pre[(seed >> 8) % (sizeof(pre) / sizeof(pre[0]))]);
+        }
+        dl = strlen(doc);
+        seed = seed * 1103515245u + 12345u;
+        step = 1 + (seed >> 8) % 11;
+        g_sp_len = 0;
+        g_sp[0] = '\0';
+        cph_jscan_init(&js, sp_emit, NULL);
+        for (k = 0; k < dl; k += step) {
+            cph_jscan_feed(&js, doc + k, dl - k < step ? dl - k : step);
+        }
+        root = cph_json_parse_object_in_text(doc, dl, &wrapped, &complex, &sole);
+        sp = root != NULL ? cJSON_GetObjectItemCaseSensitive(root, "speech_ru") : NULL;
+        compared++;
+        if (sp != NULL && cJSON_IsString(sp)) {
+            picked++;
+            if (strcmp(g_sp, sp->valuestring) != 0 || !js.speech_done) {
+                printf("    doc: %s\n    scanner: '%s' batch: '%s'\n", doc, g_sp, sp->valuestring);
+                CHECK_STR(g_sp, sp->valuestring);
+                cJSON_Delete(root);
+                break;
+            }
+        } else {
+            none++;
+            if (g_sp_len != 0) {
+                printf("    doc: %s\n    scanner: '%s' batch: none\n", doc, g_sp);
+                CHECK_EQ(g_sp_len, 0);
+                cJSON_Delete(root);
+                break;
+            }
+        }
+        cJSON_Delete(root);
+    }
+    printf("    %u documents compared (%u with a speech, %u without)\n", compared, picked, none);
+    CHECK(picked > 10000 && none > 1000);
+}
+
 /* ---- segmenter ---- */
 
 static char g_segs[8192];
@@ -632,7 +717,7 @@ static void setup(const fake_step_t *s, size_t n, const fake_extra_t *x, bool st
 static cph_status_t ask_stream(void)
 {
     cph_stream_callbacks_t cb;
-    memset(&cb, 0, sizeof(cb));
+    cph_stream_callbacks_init(&cb);
     cb.on_segment = on_seg;
     cb.user = NULL;
     cb.segmenter = cph_segmenter_defaults();
@@ -850,7 +935,7 @@ static void test_ask_stream_mismatch(void)
     s[0].body = g_sse0;
     setup(s, 1, x, true, true);
     g_h.cfg.limits.speech_max_chars = 60;
-    memset(&cb, 0, sizeof(cb));
+    cph_stream_callbacks_init(&cb);
     cb.on_segment = on_seg;
     cb.user = NULL;
     cb.segmenter.min_chars = 10;
@@ -1036,15 +1121,14 @@ static void test_dialog_turn_stream(void)
     tc.api_key = "el-k";
     tc.voice_id = "v";
     REQUIRE(cph_tts_init(&g_tts, &cph_tts_elevenlabs, &tc, fake_transport(&g_tts_net), fake_clock(&g_net), 20000) == CPH_OK);
-    memset(&d, 0, sizeof(d));
+    cph_dialog_init(&d);
     d.stt = &g_stt;
     d.llm = &g_h;
     d.tts = &g_tts;
     d.clock = fake_clock(&g_net);
     d.stream_state = &g_st;
     src = cph_mem_audio_source(&mem, g_pcm, sizeof(g_pcm));
-    sk.write = sink_w;
-    sk.user = NULL;
+    cph_audio_sink_init(&sk, sink_w, NULL);
     g_sink_bytes = 0;
     REQUIRE(cph_dialog_turn_stream(&d, &src, 0, &g_ctx_known, &sk, &g_turn) == CPH_OK);
     CHECK_EQ(g_turn.canned, CPH_CANNED_NONE);
@@ -1087,6 +1171,7 @@ int main(void)
     RUN(test_sse_overflow_and_abort);
     RUN(test_sse_fuzz);
     RUN(test_jscan);
+    RUN(test_jscan_candidates_match_batch);
     RUN(test_segmenter);
     RUN(test_adapter_transcripts_every_split);
     RUN(test_stream_request_bodies);

@@ -26,6 +26,13 @@ static cph_transport_err_t fake_post(void *ctx, const cph_http_request_t *req, c
     const fake_extra_t *x;
     static const fake_extra_t none = {0, 0, 0, 0, 0};
     size_t i, n;
+    if (!cph_http_initialised(req, resp)) {
+        f->uninitialised++;
+        if (resp != NULL) {
+            resp->err = CPH_TR_BAD_ARG;
+        }
+        return CPH_TR_BAD_ARG;
+    }
     resp->http_status = 0;
     resp->body_len = 0;
     resp->truncated = false;

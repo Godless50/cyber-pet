@@ -89,6 +89,7 @@ static cph_stream_err_t tcp_connect(ossl_stream_t *s, const char *host, uint16_t
             continue;
         }
         fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
+        (void)fcntl(fd, F_SETFD, FD_CLOEXEC); /* never inherited by a curl child (review 3 #12) */
         r = connect(fd, ai->ai_addr, ai->ai_addrlen);
         left = (int32_t)(deadline - now_ms());
         if (r != 0 && errno == EINPROGRESS && left > 0 && wait_fd(fd, POLLOUT, (uint32_t)left) > 0 &&

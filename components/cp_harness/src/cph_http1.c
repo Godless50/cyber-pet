@@ -6,6 +6,7 @@
 void cph_http1_cfg_defaults(cph_http1_cfg_t *cfg)
 {
     memset(cfg, 0, sizeof(*cfg));
+    cfg->magic = CPH_CFG_MAGIC;
     cfg->slice_ms = 100;
     cfg->connect_timeout_ms = 8000;
     cfg->keep_alive = true;
@@ -31,6 +32,9 @@ cph_status_t cph_http1_init(cph_http1_t *c, const cph_http1_cfg_t *cfg, cph_stre
 {
     if (c == NULL || stream.connect == NULL || stream.read == NULL || stream.write == NULL || stream.close == NULL ||
         clock.now_ms == NULL) {
+        return CPH_ERR_ARG;
+    }
+    if (cfg != NULL && cfg->magic != CPH_CFG_MAGIC) {
         return CPH_ERR_ARG;
     }
     memset(c, 0, sizeof(*c));
@@ -191,7 +195,14 @@ static uint32_t now_ms(const cph_http1_t *c)
 
 static uint32_t left_ms(const call_t *k)
 {
-    int32_t d = (int32_t)(k->deadline + k->cb_ms - now_ms(k->c)); /* callback time is not network time */
+    uint32_t now = now_ms(k->c);
+    int32_t d = (int32_t)(k->deadline + k->cb_ms - now); /* callback time is not network time */
+    if (k->req->abs_deadline_at != 0) {
+        int32_t a = (int32_t)(k->req->abs_deadline_at - now); /* ...but the absolute cap counts everything */
+        if (a < d) {
+            d = a;
+        }
+    }
     return d > 0 ? (uint32_t)d : 0u;
 }
 
@@ -769,7 +780,7 @@ cph_transport_err_t cph_http1_post(cph_http1_t *c, const cph_http_request_t *req
         return CPH_TR_BAD_ARG;
     }
     resp->elapsed_ms = 0;
-    if (resp->body == NULL || resp->body_cap == 0) {
+    if (!cph_http_initialised(req, resp) || resp->body == NULL || resp->body_cap == 0) {
         resp->err = CPH_TR_BAD_ARG;
         return resp->err;
     }
@@ -919,7 +930,7 @@ static cph_transport_err_t pool_post(void *ctx, const cph_http_request_t *req, c
     uint16_t port;
     bool tls;
     size_t i, pick = SIZE_MAX, idle = SIZE_MAX, lru = 0;
-    if (p == NULL || p->count == 0 || req == NULL ||
+    if (p == NULL || p->count == 0 || !cph_http_initialised(req, resp) ||
         !cph_http1_parse_url(req->url, &tls, host, sizeof(host), &port, &path)) {
         if (resp != NULL) {
             resp->err = CPH_TR_BAD_ARG;

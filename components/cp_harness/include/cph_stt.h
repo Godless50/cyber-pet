@@ -36,6 +36,7 @@ typedef enum {
 } cph_stt_container_t;
 
 typedef struct {
+    uint32_t magic; /* CPH_CFG_MAGIC, set by the *_defaults() function (mandatory) */
     const char *name;
     const char *base_url;    /* default "https://api.deepgram.com" */
     const char *api_key;

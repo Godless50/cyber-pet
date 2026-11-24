@@ -33,6 +33,7 @@ extern "C" {
 #endif
 
 typedef struct {
+    uint32_t magic; /* CPH_CFG_MAGIC, set by the *_defaults() function (mandatory) */
     const char *host;        /* default "api.deepgram.com" */
     uint16_t port;           /* default 443 */
     bool tls;                /* default true (wss) */

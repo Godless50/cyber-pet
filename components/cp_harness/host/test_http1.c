@@ -33,7 +33,7 @@ static const cph_header_t k_hdrs[] = {{"x-api-key", "sk-ant-SECRET-0123456789", 
 static cph_http_request_t mkreq(const char *body, uint32_t timeout_ms)
 {
     cph_http_request_t r;
-    memset(&r, 0, sizeof(r));
+    cph_http_request_init(&r);
     r.url = "https://api.anthropic.com/v1/messages";
     r.headers = k_hdrs;
     r.header_count = 3;
@@ -46,7 +46,7 @@ static cph_http_request_t mkreq(const char *body, uint32_t timeout_ms)
 static cph_http_response_t mkresp(void)
 {
     cph_http_response_t r;
-    memset(&r, 0, sizeof(r));
+    cph_http_response_init(&r, NULL, 0);
     r.body = g_body;
     r.body_cap = sizeof(g_body);
     return r;

@@ -39,14 +39,20 @@ typedef struct {
     const fs_event_t *events;
     size_t nevents;
     uint32_t *now;                  /* fake clock advanced on read timeouts */
-    uint32_t read_advance_ms;       /* clock advance on every SUCCESSFUL read (a slow trickle) */
+    uint32_t read_advance_ms;       /* the peer needs this long per chunk (a slow trickle); a read with a
+                                       shorter timeout waits only its timeout and returns TIMEOUT */
     const uint8_t *flood;           /* when the queue is drained: re-queue these bytes (server flood) */
     size_t flood_len;
     unsigned flood_max;             /* ... at most this many times */
     unsigned flood_done;
     uint32_t connect_delay_ms;      /* clock advance per connect (TCP + TLS time) */
-    bool write_block;               /* writes accept nothing: TIMEOUT after advancing the clock by the timeout */
+    bool write_block;               /* writes accept nothing (TIMEOUT after advancing the clock by the timeout) */
+    size_t tls_partial;             /* TLS-style: the next write puts this many bytes on the wire but reports
+                                       TIMEOUT with nothing written (a record held half-sent) */
+    bool silent;                    /* after the handshake the peer reads everything and never sends a byte */
     /* state */
+    uint32_t owed_ms;               /* trickle: time still to wait for the next chunk */
+    unsigned reads;                 /* read() calls (back-pressure tests: the client must stop reading) */
     bool fired[FS_MAX_EVENTS];
     uint8_t in[FS_IN_CAP];
     size_t in_len, in_pos;

@@ -1,7 +1,8 @@
 /*
  * Scripted fake HTTP/1.1 server behind a cph_stream_t, for cph_http1 tests. It reads each request
  * (head + Content-Length body), records it, and answers with the next scripted response bytes.
- * Clock: read / write timeouts advance *now by the timeout; read_advance_ms per successful read.
+ * Clock: read / write timeouts advance *now by the timeout; read_advance_ms of waiting per chunk,
+ * never more than the read's own timeout.
  */
 #ifndef CPH_FAKE_HTTP_H
 #define CPH_FAKE_HTTP_H
@@ -28,7 +29,9 @@ typedef struct {
     size_t n;
     size_t read_chunk;           /* max bytes per read, 0 = pseudo-random 1..64 */
     uint32_t seed;
-    uint32_t read_advance_ms;    /* clock advance per successful read (trickle) */
+    uint32_t read_advance_ms;    /* the server needs this long per chunk (trickle): a read with a shorter
+                                  * timeout waits only its timeout and returns TIMEOUT (like a socket) */
+    uint32_t owed_ms;            /* internal: time still to wait for the current chunk */
     uint32_t *now;
     int connect_failures;        /* first N connects fail */
     cph_stream_err_t connect_err;/* with this error (default CPH_ST_CONNECT) */

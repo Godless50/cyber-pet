@@ -99,6 +99,8 @@ void cph_history_clear(cph_history_t *h);
  */
 bool cph_history_push(cph_history_t *h, const char *user, size_t user_len, const char *asst, size_t asst_len);
 size_t cph_history_count(const cph_history_t *h);
+/* Removes the newest pair (false if empty). */
+bool cph_history_pop_last(cph_history_t *h);
 /* Returns NUL-terminated texts of pair i (0 = oldest). false if out of range. */
 bool cph_history_get(const cph_history_t *h, size_t i, const char **user, size_t *user_len, const char **asst,
                      size_t *asst_len);

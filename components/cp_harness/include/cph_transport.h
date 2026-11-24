@@ -56,7 +56,13 @@ typedef enum {
     CPH_TR_ABORTED = 7   /* on_chunk asked to stop */
 } cph_transport_err_t;
 
+#define CPH_HTTP_REQ_MAGIC 0x52513033u
+#define CPH_HTTP_RESP_MAGIC 0x52533033u
+
+/* cph_http_request_init() / cph_http_response_init() are MANDATORY (review 3 #13): they zero every
+ * optional field (callbacks, limits) and set the guard every transport checks (CPH_TR_BAD_ARG without). */
 typedef struct {
+    uint32_t magic; /* set by cph_http_request_init */
     const char *url;
     const cph_header_t *headers;
     size_t header_count;
@@ -69,9 +75,13 @@ typedef struct {
     /* optional: a streamed (on_chunk) response that delivers no byte for this long fails with
      * CPH_TR_TIMEOUT even if timeout_ms is not reached yet (0 = no stall limit) */
     uint32_t stall_timeout_ms;
+    /* optional absolute cap (clock value of the transport's clock, 0 = none): the call ends by then,
+     * callback time INCLUDED (timeout_ms counts network time only) - the turn cap of the dialogue */
+    uint32_t abs_deadline_at;
 } cph_http_request_t;
 
 typedef struct {
+    uint32_t magic; /* set by cph_http_response_init */
     cph_transport_err_t err;
     int http_status;
     char *body;      /* caller-provided */
@@ -95,6 +105,12 @@ typedef struct {
 } cph_transport_t;
 
 const char *cph_transport_err_name(cph_transport_err_t e);
+
+void cph_http_request_init(cph_http_request_t *r);
+/* body / body_cap: the caller's buffer for a buffered body (>= 1 byte) */
+void cph_http_response_init(cph_http_response_t *r, char *body, size_t body_cap);
+/* For transports: both structs were initialised with the functions above. */
+bool cph_http_initialised(const cph_http_request_t *req, const cph_http_response_t *resp);
 
 /* Helper for transports: parses a Retry-After value (delta-seconds only; HTTP-dates give 0). */
 uint32_t cph_parse_retry_after_ms(const char *value, size_t len);

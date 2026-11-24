@@ -24,6 +24,7 @@
 void cph_tts_cfg_defaults(cph_tts_cfg_t *cfg)
 {
     memset(cfg, 0, sizeof(*cfg));
+    cfg->magic = CPH_CFG_MAGIC;
     cfg->name = "elevenlabs";
     cfg->base_url = "https://api.elevenlabs.io";
     cfg->api_key = "";
@@ -223,7 +224,7 @@ cph_status_t cph_tts_init(cph_tts_t *t, const cph_tts_adapter_t *adapter, const 
                           cph_transport_t transport, cph_clock_t clock, uint32_t deadline_ms)
 {
     size_t i;
-    if (t == NULL || cfg == NULL) {
+    if (t == NULL || cfg == NULL || cfg->magic != CPH_CFG_MAGIC) {
         return CPH_ERR_ARG;
     }
     memset(t, 0, sizeof(*t));
@@ -322,11 +323,22 @@ static bool sink_write(cph_tts_t *t, const uint8_t *p, size_t n)
             t->res->first_audio_at = 1; /* 0 means "none" */
         }
     }
-    if (!t->sink->write(t->sink->user, p, n)) {
-        t->sink_failed = true;
-        return false;
+    {
+        /* honours the sink's space()/wait() (TCP back-pressure while we wait) until the end of this
+         * request's budget / the turn cap; anything the sink cannot take in time is dropped -> partial */
+        uint32_t dl = t->t_start + t->deadline_ms;
+        size_t done = 0;
+        cph_sink_result_t r;
+        if (t->abs_deadline_at != 0 && (int32_t)(t->abs_deadline_at - dl) < 0) {
+            dl = t->abs_deadline_at;
+        }
+        r = cph_sink_put(t->sink, p, n, cph_pcm_frame_bytes(t->cfg.format), t->clock, dl, &done);
+        t->res->audio_bytes += done;
+        if (r != CPH_SINK_OK) {
+            t->sink_failed = true;
+            return false;
+        }
     }
-    t->res->audio_bytes += n;
     return true;
 }
 
@@ -370,7 +382,7 @@ static bool tts_retry_same(cph_outcome_t o)
 cph_status_t cph_tts_speak(cph_tts_t *t, const char *text, size_t len, const cph_audio_sink_t *sink, cph_tts_result_t *out)
 {
     size_t m;
-    if (t == NULL || !t->initialised || sink == NULL || sink->write == NULL || out == NULL) {
+    if (t == NULL || !t->initialised || !cph_audio_sink_valid(sink) || out == NULL) {
         return CPH_ERR_ARG;
     }
     memset(out, 0, sizeof(*out));
@@ -390,6 +402,14 @@ cph_status_t cph_tts_speak(cph_tts_t *t, const char *text, size_t len, const cph
         for (n = 0; n < t->cfg.max_attempts; n++) {
             uint32_t elapsed = t->clock.now_ms(t->clock.ctx) - t->t_start;
             uint32_t remaining = elapsed < t->deadline_ms ? t->deadline_ms - elapsed : 0;
+            if (t->abs_deadline_at != 0) {
+                /* the turn's absolute cap (review 3 #2) bounds every TTS request */
+                int32_t al = (int32_t)(t->abs_deadline_at - t->clock.now_ms(t->clock.ctx));
+                uint32_t a_left = al > 0 ? (uint32_t)al : 0u;
+                if (a_left < remaining) {
+                    remaining = a_left;
+                }
+            }
             cph_http_request_t rq;
             cph_http_response_t rs;
             cph_speech_attempt_t *a;
@@ -415,14 +435,15 @@ cph_status_t cph_tts_speak(cph_tts_t *t, const char *text, size_t len, const cph
                 cph_tts_wipe_secrets(t);
                 o = CPH_OUT_BUILD_ERROR;
             } else {
-                memset(&rq, 0, sizeof(rq));
-                memset(&rs, 0, sizeof(rs));
+                cph_http_request_init(&rq);
+                cph_http_response_init(&rs, NULL, 0);
                 rq.url = t->req.url;
                 rq.headers = t->req.headers;
                 rq.header_count = t->req.header_count;
                 rq.body = t->req.body;
                 rq.body_len = t->req.body_len;
                 rq.timeout_ms = t->cfg.timeout_ms < remaining ? t->cfg.timeout_ms : remaining;
+                rq.abs_deadline_at = t->abs_deadline_at;
                 rs.body = t->err;
                 rs.body_cap = sizeof(t->err);
                 rs.on_chunk = on_chunk;
@@ -494,4 +515,11 @@ cph_status_t cph_tts_speak_ctx(cph_tts_t *t, const char *text, size_t len, const
     st = cph_tts_speak(t, text, len, sink, out);
     t->req.previous_text = NULL;
     return st;
+}
+
+void cph_tts_set_deadline(cph_tts_t *t, uint32_t at)
+{
+    if (t != NULL) {
+        t->abs_deadline_at = at;
+    }
 }

@@ -44,6 +44,7 @@ extern "C" {
 #define CPH_TTS_WS_MAX_MESSAGE (2u * 1024u * 1024u)
 
 typedef struct {
+    uint32_t magic; /* CPH_CFG_MAGIC, set by the *_defaults() function (mandatory) */
     const char *host;           /* default "api.elevenlabs.io" */
     uint16_t port;              /* default 443 */
     bool tls;                   /* default true */
@@ -63,6 +64,8 @@ typedef struct {
     uint32_t connect_timeout_ms;   /* default 3000 */
     uint32_t write_timeout_ms;     /* default 300 */
     uint32_t keepalive_ms;         /* {"text":" "} after this much silence on our side, default 15000 */
+    uint32_t first_audio_timeout_ms; /* no audio this long after the first text -> the session fails (HTTP
+                                        fallback), default 2500; 0 = off */
     uint32_t max_message;          /* default CPH_TTS_WS_MAX_MESSAGE: one generation chunk of at most 500
                                       characters (the schedule maximum) ~ 30 s of PCM16 at 16 kHz = 0.96 MB,
                                       x 4/3 base64 + alignment arrays < 2 MB; streamed, costs no memory */
@@ -133,8 +136,10 @@ typedef struct {
     char tx[1400];            /* outgoing JSON */
     cph_tws_scan_t scan;
     const cph_audio_sink_t *sink;
-    uint8_t carry[8];
-    size_t carry_len;
+    uint8_t pend[2048];       /* decoded PCM not yet taken by the sink (back-pressure buffer) */
+    size_t pend_len;
+    size_t overflow_dropped;  /* bytes lost because pend was full (0 by construction) */
+    bool no_audio_in_time;    /* first_audio_timeout_ms expired */
     size_t frame;
     bool open;
     bool final_seen;
@@ -149,6 +154,8 @@ typedef struct {
     uint32_t first_audio_at;   /* clock value of the first audio byte to the sink (0 = none) */
     size_t audio_bytes;        /* delivered to the sink */
     uint32_t messages, keepalives, texts;
+    uint32_t binary_ignored;   /* binary frames received and ignored */
+    uint32_t audio_messages;   /* messages that carried audio */
     size_t text_bytes;
     bool dropped_tail;         /* the audio ended with half a frame */
     cph_ws_err_t last_err;

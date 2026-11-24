@@ -597,12 +597,23 @@ static void test_send_blocked_peer(void)
     REQUIRE(connect_default() == CPH_WS_OK);
     g_srv.write_block = true;
     t0 = g_now;
-    CHECK_EQ(cph_ws_send(&g_ws, CPH_WS_OP_BINARY, data, sizeof(data), 200), CPH_WS_TIMEOUT);
+    CHECK_EQ(cph_ws_send(&g_ws, CPH_WS_OP_BINARY, data, sizeof(data), 200), CPH_WS_IO);
     CHECK(g_now - t0 <= 200u + 200u);
-    CHECK_EQ(g_ws.state, CPH_WSS_OPEN);
-    g_srv.write_block = false;
-    CHECK_EQ(cph_ws_send(&g_ws, CPH_WS_OP_BINARY, data, sizeof(data), 200), CPH_WS_OK);
-    CHECK_EQ(g_srv.audio_bytes, sizeof(data));
+    CHECK_EQ(g_ws.state, CPH_WSS_CLOSED); /* review 3 #8: dropped, never "busy but open" */
+    CHECK_EQ(cph_ws_send(&g_ws, CPH_WS_OP_BINARY, data, sizeof(data), 200), CPH_WS_CLOSED);
+    /* TLS-style partial record: 5 bytes of the frame are on the wire although "nothing" was written.
+     * Before: TIMEOUT (busy), and the next send started a new frame after them -> garbage on the wire. */
+    fs_init(&g_srv, &g_now);
+    REQUIRE(connect_default() == CPH_WS_OK);
+    g_srv.tls_partial = 5;
+    {
+        size_t frames = g_srv.frames;
+        CHECK_EQ(cph_ws_send(&g_ws, CPH_WS_OP_BINARY, data, 100, 100), CPH_WS_IO);
+        CHECK_EQ(g_ws.state, CPH_WSS_CLOSED);
+        CHECK_EQ(cph_ws_send(&g_ws, CPH_WS_OP_TEXT, (const uint8_t *)"x", 1, 100), CPH_WS_CLOSED);
+        CHECK_EQ(g_srv.frames, frames); /* no frame ever followed the torn one */
+        CHECK(g_srv.mask_ok);
+    }
 }
 
 /* Review #10c: a handshake request that does not fit ws->hs (long path) is refused with BAD_ARG and the

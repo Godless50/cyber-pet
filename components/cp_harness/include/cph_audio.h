@@ -46,13 +46,39 @@ typedef struct {
 cph_audio_source_t cph_mem_audio_source(cph_mem_audio_t *m, const uint8_t *data, size_t len);
 
 /*
- * Sink for synthesised PCM (the speaker). write() always receives whole sample frames (the TTS chain
- * re-assembles samples split across network chunks); returning false stops the synthesis.
+ * Sink for synthesised PCM (the speaker). Contract (review 3 #6), the same for HTTP and WebSocket TTS:
+ *   - write() receives whole sample frames only; it must not block for the playback time. It returns
+ *     true when it took ALL len bytes, false when it refuses (the audio is dropped: the reply becomes
+ *     partial and the history keeps only what was voiced).
+ *   - space() (optional): bytes write() can take right now. When given, the TTS chains never offer more,
+ *     and stop reading the network (TCP back-pressure) while the sink is full.
+ *   - wait() (optional, with space()): block until space is available or ms elapsed (e.g. a semaphore
+ *     given by the I2S task); returns true if space may be available, false if none will come (the rest is
+ *     dropped). wait() must really block (up to ms): it is called in a loop until the deadline. Without wait(), a full sink at the
+ *     end of the reply ends the playback of the rest (dropped, partial).
+ * Size guidance: PCM16 mono 16 kHz = 32 000 B/s. The WebSocket TTS delivers a whole reply much faster
+ * than real time (18 s of speech ~ 576 KB in about a second); with space()/wait() a queue of 1..2 s
+ * (32..64 KB) is enough, without them the queue must hold the longest reply (speech cap 280 chars
+ * ~ 20 s = 640 KB in PSRAM).
+ * cph_audio_sink_init() is mandatory (sets the guard checked by every TTS entry point).
  */
+#define CPH_SINK_MAGIC 0x534E4B33u
 typedef struct {
+    uint32_t magic; /* set by cph_audio_sink_init */
     bool (*write)(void *user, const uint8_t *pcm, size_t len);
+    size_t (*space)(void *user);
+    bool (*wait)(void *user, uint32_t ms);
     void *user;
 } cph_audio_sink_t;
+
+void cph_audio_sink_init(cph_audio_sink_t *s, bool (*write)(void *user, const uint8_t *pcm, size_t len), void *user);
+bool cph_audio_sink_valid(const cph_audio_sink_t *s);
+
+typedef enum { CPH_SINK_OK = 0, CPH_SINK_FULL = 1, CPH_SINK_REFUSED = 2 } cph_sink_result_t;
+/* Writes p[0..n) (n a multiple of frame) honouring space()/wait() until clock reaches `deadline` (a
+ * deadline in the past = take only what fits now). *done = bytes accepted. */
+cph_sink_result_t cph_sink_put(const cph_audio_sink_t *s, const uint8_t *p, size_t n, size_t frame, cph_clock_t clock,
+                               uint32_t deadline, size_t *done);
 
 #define CPH_WAV_HEADER_BYTES 44u
 /* Canonical 44-byte RIFF/WAVE PCM header. Returns 44, or 0 for an unsupported format / size. */

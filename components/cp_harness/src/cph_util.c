@@ -20,6 +20,25 @@ const char *cph_status_name(cph_status_t s)
     return "unknown";
 }
 
+void cph_http_request_init(cph_http_request_t *r)
+{
+    memset(r, 0, sizeof(*r));
+    r->magic = CPH_HTTP_REQ_MAGIC;
+}
+
+void cph_http_response_init(cph_http_response_t *r, char *body, size_t body_cap)
+{
+    memset(r, 0, sizeof(*r));
+    r->magic = CPH_HTTP_RESP_MAGIC;
+    r->body = body;
+    r->body_cap = body_cap;
+}
+
+bool cph_http_initialised(const cph_http_request_t *req, const cph_http_response_t *resp)
+{
+    return req != NULL && resp != NULL && req->magic == CPH_HTTP_REQ_MAGIC && resp->magic == CPH_HTTP_RESP_MAGIC;
+}
+
 const char *cph_transport_err_name(cph_transport_err_t e)
 {
     switch (e) {

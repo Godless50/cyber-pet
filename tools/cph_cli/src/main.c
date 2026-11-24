@@ -309,7 +309,7 @@ static cph_status_t ask_any(app_t *a, const char *text, bool stream, bool quiet)
     if (!stream) {
         return cph_harness_ask(&a->h, cli_ctx(a), text, strlen(text), &a->res);
     }
-    memset(&cb, 0, sizeof(cb));
+    cph_stream_callbacks_init(&cb);
     sp.t0 = now_ms();
     sp.quiet = quiet;
     cb.on_segment = print_segment;
@@ -780,8 +780,7 @@ static int cmd_tts_ws(app_t *a, const char *text, const char *out_path)
     if (!need(a->cfg.has_tts_ws, "tts_ws") || wav_open(&w, out_path, a->cfg.tts_ws.format) != 0) {
         return 1;
     }
-    sk.write = wav_write;
-    sk.user = &w;
+    cph_audio_sink_init(&sk, wav_write, &w);
     t0 = now_ms();
     e = cph_tts_ws_open(s, &a->cfg.tts_ws, ossl_stream_iface(&a->ossl_tts), ossl_rng(), monotonic_clock());
     if (e != CPH_WS_OK) {
@@ -830,8 +829,7 @@ static int cmd_tts(app_t *a, const char *text, const char *out_path)
     if (!need(a->tts_ok, "tts") || wav_open(&w, out_path, a->cfg.tts.format) != 0) {
         return 1;
     }
-    sk.write = wav_write;
-    sk.user = &w;
+    cph_audio_sink_init(&sk, wav_write, &w);
     if (cph_tts_speak(&a->tts, text, strlen(text), &sk, r) != CPH_OK) {
         fprintf(stderr, "tts rejected the text (empty, invalid UTF-8 or longer than %u bytes)\n",
                 (unsigned)a->cfg.tts.max_text_bytes);
@@ -987,9 +985,8 @@ static int run_turn(app_t *a, const audio_file_t *af, const char *out_path, bool
     if (wav_open(&w, out_path, a->cfg.tts.format) != 0) {
         return 1;
     }
-    sk.write = wav_write;
-    sk.user = &w;
-    memset(&d, 0, sizeof(d));
+    cph_audio_sink_init(&sk, wav_write, &w);
+    cph_dialog_init(&d);
     d.stt = &a->stt;
     d.llm = &a->h;
     d.tts = &a->tts;
@@ -1017,7 +1014,7 @@ static int run_turn(app_t *a, const audio_file_t *af, const char *out_path, bool
         d.live_stream = ossl_stream_iface(&a->ossl);
         d.rng = ossl_rng();
         d.live = &a->live;
-        memset(&la, 0, sizeof(la));
+        cph_live_audio_init(&la);
         la.read = mic_read;
         la.user = &mic;
         la.keep = g_keep;

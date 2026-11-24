@@ -1,4 +1,8 @@
+#if defined(__linux__)
+#define _GNU_SOURCE /* pipe2 */
+#else
 #define _POSIX_C_SOURCE 200809L
+#endif
 
 #include "curl_transport.h"
 
@@ -107,6 +111,39 @@ static uint32_t mono_now(void *ctx)
         return 0;
     }
     return (uint32_t)((uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u);
+}
+
+/* review 3 #12: every descriptor of this process is close-on-exec, so a curl child (and the children of
+ * nested calls) never inherits the pipes of another call or the TLS sockets */
+static int cloexec_pipe(int p[2])
+{
+#if defined(__linux__)
+    return pipe2(p, O_CLOEXEC);
+#else
+    if (pipe(p) != 0) {
+        return -1;
+    }
+    if (fcntl(p[0], F_SETFD, FD_CLOEXEC) != 0 || fcntl(p[1], F_SETFD, FD_CLOEXEC) != 0) {
+        close(p[0]);
+        close(p[1]);
+        p[0] = p[1] = -1;
+        return -1;
+    }
+    return 0;
+#endif
+}
+
+/* in the child, before exec: nothing above fd 3 survives (async-signal-safe: close only) */
+static void close_from(int lowfd)
+{
+    long max = sysconf(_SC_OPEN_MAX);
+    int fd;
+    if (max < 0 || max > (1L << 20)) {
+        max = 1L << 20;
+    }
+    for (fd = lowfd; fd < (int)max; fd++) {
+        (void)close(fd);
+    }
 }
 
 cph_clock_t monotonic_clock(void)
@@ -387,7 +424,7 @@ static cph_transport_err_t curl_post(void *ctx, const cph_http_request_t *req, c
         free(opp);
         return resp->err;
     }
-    fd = open(body_path, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    fd = open(body_path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
     if (fd < 0) {
         resp->err = CPH_TR_IO;
         goto cleanup;
@@ -464,7 +501,7 @@ static cph_transport_err_t curl_post(void *ctx, const cph_http_request_t *req, c
         goto cleanup;
     }
 
-    if (pipe(in_pipe) != 0 || pipe(out_pipe) != 0 || pipe(hdr_pipe) != 0) {
+    if (cloexec_pipe(in_pipe) != 0 || cloexec_pipe(out_pipe) != 0 || cloexec_pipe(hdr_pipe) != 0) {
         resp->err = CPH_TR_IO;
         goto cleanup;
     }
@@ -482,7 +519,7 @@ static cph_transport_err_t curl_post(void *ctx, const cph_http_request_t *req, c
         sigprocmask(SIG_SETMASK, &old_mask, NULL);
     }
     if (pid == 0) {
-        int efd = open(err_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        int efd = open(err_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
         sigprocmask(SIG_SETMASK, &old_mask, NULL);
         signal(SIGINT, SIG_DFL);
         signal(SIGTERM, SIG_DFL);
@@ -496,7 +533,7 @@ static cph_transport_err_t curl_post(void *ctx, const cph_http_request_t *req, c
         {
             /* fd 3 = header pipe; moved out of the way first so closing the other pipe ends (any of which
              * may itself be fd 3) cannot close it */
-            int hfd = fcntl(hdr_pipe[1], F_DUPFD, 10);
+            int hfd = fcntl(hdr_pipe[1], F_DUPFD_CLOEXEC, 10);
             close(hdr_pipe[0]);
             close(hdr_pipe[1]);
             close(in_pipe[0]);
@@ -507,6 +544,7 @@ static cph_transport_err_t curl_post(void *ctx, const cph_http_request_t *req, c
                 _exit(126);
             }
             close(hfd);
+            close_from(4); /* other calls' pipes, sockets, files: never inherited (dup2 cleared CLOEXEC on 0..3) */
         }
         {
             char *const argv[] = {(char *)t->curl_path, (char *)"-q", (char *)"-K", (char *)"-", NULL};
@@ -537,12 +575,15 @@ static cph_transport_err_t curl_post(void *ctx, const cph_http_request_t *req, c
         struct pollfd pfd[2];
         uint32_t now = mono_now(NULL), el = now - t0 - opp->cb_ms, wait;
         int pr, nf = 0;
-        if (el >= hard_ms) {
-            kill(pid, SIGKILL);
+        if (el >= hard_ms || (req->abs_deadline_at != 0 && (int32_t)(req->abs_deadline_at - now) <= 0)) {
+            kill(pid, SIGKILL); /* network deadline, or the caller's absolute cap (callback time included) */
             killed = 1;
             break;
         }
         wait = hard_ms - el;
+        if (req->abs_deadline_at != 0 && (uint32_t)(req->abs_deadline_at - now) < wait) {
+            wait = req->abs_deadline_at - now;
+        }
         if (req->stall_timeout_ms != 0) {
             /* stall: no byte from curl for this long while WAITING (callback time excluded) */
             uint32_t idle = now - last_data;

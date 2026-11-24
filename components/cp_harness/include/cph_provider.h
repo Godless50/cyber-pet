@@ -67,6 +67,7 @@ typedef struct {
 /* ---- Provider configuration ---- */
 
 typedef struct {
+    uint32_t magic; /* CPH_CFG_MAGIC, set by the *_defaults() function (mandatory) */
     const char *name;     /* for logs / results, e.g. "claude", "deepseek" */
     const char *base_url; /* e.g. "https://api.anthropic.com", no trailing path for anthropic */
     const char *model;

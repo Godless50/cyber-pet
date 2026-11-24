@@ -7,6 +7,7 @@
 void cph_stt_stream_cfg_defaults(cph_stt_stream_cfg_t *cfg)
 {
     memset(cfg, 0, sizeof(*cfg));
+    cfg->magic = CPH_CFG_MAGIC;
     cfg->host = "api.deepgram.com";
     cfg->port = 443;
     cfg->tls = true;
@@ -51,7 +52,7 @@ static bool printable(const char *s, size_t max)
 
 cph_status_t cph_stt_stream_cfg_validate(const cph_stt_stream_cfg_t *c)
 {
-    if (c == NULL) {
+    if (c == NULL || c->magic != CPH_CFG_MAGIC) {
         return CPH_ERR_ARG;
     }
     if (!printable(c->host, 128) || c->host[0] == '\0' || strchr(c->host, '/') != NULL || c->port == 0 ||
@@ -241,7 +242,7 @@ cph_ws_err_t cph_stt_stream_open(cph_stt_stream_t *s, const cph_stt_stream_cfg_t
     size_t nh = 0;
     cph_ws_err_t e;
     cph_sbuf_t a;
-    if (s == NULL || cfg == NULL || clock.now_ms == NULL) {
+    if (s == NULL || cfg == NULL || cfg->magic != CPH_CFG_MAGIC || clock.now_ms == NULL) {
         return CPH_WS_BAD_ARG;
     }
     memset(s, 0, sizeof(*s));
@@ -307,10 +308,6 @@ cph_ws_err_t cph_stt_stream_feed(cph_stt_stream_t *s, const uint8_t *pcm, size_t
     while (len > 0) {
         size_t n = len < 8192u ? len : 8192u;
         cph_ws_err_t e = cph_ws_send(&s->ws, CPH_WS_OP_BINARY, pcm, n, s->cfg.write_timeout_ms);
-        if (e == CPH_WS_TIMEOUT) {
-            s->last_err = e;
-            return e; /* busy: this part was not sent, the session stays open */
-        }
         if (e != CPH_WS_OK) {
             s->open = false;
             s->last_err = e;

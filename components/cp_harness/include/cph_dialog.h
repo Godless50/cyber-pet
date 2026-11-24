@@ -29,8 +29,13 @@ extern "C" {
 #endif
 
 #define CPH_DIALOG_SEG_QUEUE 32u
+#define CPH_DIALOG_MAGIC 0x444C4733u
+#define CPH_LIVE_AUDIO_MAGIC 0x4C495633u
 
+/* cph_dialog_init() is mandatory (review 3 #13): it zeroes the struct and sets the guard that every turn
+ * entry point checks (a forgotten init is CPH_ERR_ARG, not a jump through a garbage pointer). */
 typedef struct {
+    uint32_t magic;
     cph_stt_t *stt;       /* REST STT chain (also the fallback of the live path) */
     cph_harness_t *llm;
     cph_tts_t *tts;
@@ -43,8 +48,11 @@ typedef struct {
     /* streaming LLM (cph_dialog_turn_stream / _live_stream only) */
     cph_stream_state_t *stream_state; /* caller-allocated (~20 KB) */
     cph_segmenter_cfg_t segmenter;    /* zeroed = defaults */
-    uint32_t turn_deadline_ms;        /* streaming: queued sentences are not started later than this after
-                                         the end of speech (0 = 30000) */
+    uint32_t turn_deadline_ms;        /* THE turn cap (review 3 #2): absolute wall-clock bound from the end of
+                                         speech for everything after it - STT, every LLM attempt (consumer
+                                         time included), every TTS request, socket drains and fallbacks; when
+                                         it is reached the turn stops cleanly (TOO_SLOW only if nothing was
+                                         voiced). 0 = 30000 */
     /* optional: ElevenLabs TTS over WebSocket for the streaming turns (NULL = HTTP per sentence) */
     const cph_tts_ws_cfg_t *tts_ws_cfg;
     cph_stream_t tts_ws_stream;       /* its own byte stream (third connection) */
@@ -102,6 +110,13 @@ typedef struct {
     uint32_t tts_ws_text_to_audio_ms; /* first text sent -> first audio byte */
     cph_ws_err_t tts_ws_err;
     bool tts_ws_off;             /* internal: HTTP TTS for the rest of this reply */
+    uint32_t cap_at;             /* clock value of the turn cap */
+    char voiced[CPH_SPEECH_MAX_BYTES + 1]; /* what was actually voiced (history) */
+    size_t voiced_len;
+    bool history_trimmed;        /* the history turn was replaced by the voiced text (+ "interrupted") */
+    uint16_t ws_seg_end[CPH_DIALOG_SEG_QUEUE]; /* internal: segment ends in tts_ws_text */
+    uint32_t ws_seg_mark[CPH_DIALOG_SEG_QUEUE]; /* internal: audio messages seen when the segment was sent */
+    uint16_t ws_seg_n;
     char tts_ws_text[CPH_SPEECH_MAX_BYTES + 1]; /* internal: text sent over the socket */
     size_t tts_ws_text_len;
     uint8_t live_buf[3200];      /* internal: live capture buffer (kept off the task stack) */
@@ -125,6 +140,7 @@ cph_status_t cph_dialog_turn(const cph_dialog_t *d, const cph_audio_source_t *au
  * after a reconnect and for the REST fallback; if it overflows, the fallbacks are disabled.
  */
 typedef struct {
+    uint32_t magic; /* cph_live_audio_init() is mandatory */
     size_t (*read)(void *user, uint8_t *buf, size_t cap, uint32_t timeout_ms, bool *end_of_speech);
     void *user;
     uint8_t *keep;
@@ -177,6 +193,8 @@ cph_status_t cph_dialog_turn_live_stream(const cph_dialog_t *d, const cph_live_a
                                          const cph_audio_sink_t *sink, cph_dialog_result_t *out);
 
 const char *cph_stt_path_name(cph_stt_path_t p);
+void cph_dialog_init(cph_dialog_t *d);
+void cph_live_audio_init(cph_live_audio_t *a);
 
 #ifdef __cplusplus
 }

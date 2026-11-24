@@ -6,6 +6,7 @@
 void cph_provider_cfg_defaults(cph_provider_cfg_t *cfg)
 {
     memset(cfg, 0, sizeof(*cfg));
+    cfg->magic = CPH_CFG_MAGIC;
     cfg->name = "";
     cfg->base_url = "";
     cfg->model = "";
@@ -122,7 +123,7 @@ cph_status_t cph_provider_validate(const cph_provider_t *p)
 {
     const cph_provider_cfg_t *c;
     size_t i;
-    if (p == NULL) {
+    if (p == NULL || p->cfg.magic != CPH_CFG_MAGIC) {
         return CPH_ERR_ARG;
     }
     c = &p->cfg;

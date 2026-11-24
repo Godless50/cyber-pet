@@ -106,6 +106,7 @@ typedef struct {
 } cph_result_t;
 
 typedef struct {
+    uint32_t magic; /* CPH_CFG_MAGIC, set by the *_defaults() function (mandatory) */
     const cph_provider_t *providers; /* copied into the harness */
     size_t provider_count;           /* 1..CPH_MAX_PROVIDERS */
     cph_transport_t transport;
@@ -150,6 +151,8 @@ typedef struct cph_harness_s {
     size_t facts_dropped;
     bool ctx_lifted, ctx_inhibited; /* robot state of the current ask (action gating) */
     cph_context_t null_ctx; /* internal: the fail-closed context used when the caller passes NULL */
+    uint32_t call_deadline_at; /* absolute cap for asks (cph_harness_set_deadline), 0 = none */
+    cph_reply_t hist_reply;    /* internal scratch of cph_harness_history_replace_last (kept off the stack) */
     char *url;
     char *auth;
     char *req_body;
@@ -184,7 +187,9 @@ typedef struct cph_harness_s {
  * the retry / fallback chain sees exactly the provider's time. The consumer bounds itself (TTS deadline,
  * dialogue turn deadline). ctx NULL: robot state unknown -> treated as motion inhibited (no motions).
  */
+#define CPH_STREAM_CB_MAGIC 0x53434233u
 typedef struct {
+    uint32_t magic; /* cph_stream_callbacks_init() is mandatory */
     bool (*on_segment)(void *user, const char *text, size_t len, uint32_t index);
     void *user;
     cph_segmenter_cfg_t segmenter;
@@ -232,6 +237,15 @@ cph_status_t cph_harness_ask_stream(cph_harness_t *h, cph_stream_state_t *st, co
                                     cph_result_t *out);
 
 void cph_harness_history_clear(cph_harness_t *h);
+/* Mandatory before filling a cph_stream_callbacks_t (zeroes it, segmenter defaults, sets the guard). */
+void cph_stream_callbacks_init(cph_stream_callbacks_t *cb);
+/* Absolute cap (clock value) for the following asks, consumer time INCLUDED (the turn cap of the
+ * dialogue): no attempt starts after it, every attempt's transport ends by it. 0 = none. Consumer time is
+ * still excluded from the provider's timeout / breaker accounting. */
+void cph_harness_set_deadline(cph_harness_t *h, uint32_t at);
+/* Replaces the newest history turn's assistant text by what was actually voiced (marked
+ * "interrupted": true) - used when the audio of a reply was cut / skipped. */
+bool cph_harness_history_replace_last(cph_harness_t *h, const char *spoken, size_t len);
 const cph_history_t *cph_harness_history(const cph_harness_t *h);
 
 /*

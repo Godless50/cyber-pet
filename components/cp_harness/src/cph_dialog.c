@@ -14,6 +14,18 @@ const char *cph_stt_path_name(cph_stt_path_t p)
     return "unknown";
 }
 
+void cph_dialog_init(cph_dialog_t *d)
+{
+    memset(d, 0, sizeof(*d));
+    d->magic = CPH_DIALOG_MAGIC;
+}
+
+void cph_live_audio_init(cph_live_audio_t *a)
+{
+    memset(a, 0, sizeof(*a));
+    a->magic = CPH_LIVE_AUDIO_MAGIC;
+}
+
 static uint32_t dnow(const cph_dialog_t *d)
 {
     return d->clock.now_ms(d->clock.ctx);
@@ -24,6 +36,29 @@ static void set_canned(cph_dialog_result_t *out, cph_canned_phrase_t p)
     out->canned = p;
     cph_canned_reply(p, &out->canned_reply);
     out->reply = &out->canned_reply;
+}
+
+/* ---- the turn cap (review 3 #2): ONE absolute wall-clock bound for everything after the end of speech ---- */
+
+static uint32_t cap_ms(const cph_dialog_t *d)
+{
+    return d->turn_deadline_ms != 0 ? d->turn_deadline_ms : 30000u;
+}
+
+static uint32_t cap_left(const cph_dialog_t *d, const cph_dialog_result_t *out)
+{
+    int32_t l = (int32_t)(out->cap_at - dnow(d));
+    return l > 0 ? (uint32_t)l : 0u;
+}
+
+/* what the robot actually said (for the history) */
+static void voiced_add(cph_dialog_result_t *out, const char *text, size_t len)
+{
+    if (out->voiced_len + len < sizeof(out->voiced)) {
+        memcpy(out->voiced + out->voiced_len, text, len);
+        out->voiced_len += len;
+        out->voiced[out->voiced_len] = '\0';
+    }
 }
 
 /* LLM + TTS after a transcript is known. */
@@ -38,7 +73,9 @@ static void answer(const cph_dialog_t *d, const cph_context_t *ctx, const char *
     }
     t0 = dnow(d);
     out->llm_called = true;
+    cph_harness_set_deadline(d->llm, out->cap_at);
     st = cph_harness_ask(d->llm, ctx, text, len, &out->llm);
+    cph_harness_set_deadline(d->llm, 0);
     out->llm_ms = dnow(d) - t0;
     if (st != CPH_OK) {
         /* the transcript itself was unusable -> "not heard"; an internal error is not the user's fault */
@@ -53,11 +90,22 @@ static void answer(const cph_dialog_t *d, const cph_context_t *ctx, const char *
     if (out->llm.reply.speech_len == 0) {
         return; /* sound / motion-only answer */
     }
+    if (cap_left(d, out) == 0) {
+        out->tts_skipped = 1;
+        out->canned = CPH_CANNED_TOO_SLOW; /* nothing voiced: the cap left no time for TTS */
+        return;
+    }
     out->tts_called = true;
+    cph_tts_set_deadline(d->tts, out->cap_at);
     if (cph_tts_speak(d->tts, out->llm.reply.speech, out->llm.reply.speech_len, sink, &out->tts) != CPH_OK ||
         (out->tts.outcome != CPH_OUT_OK && out->tts.audio_bytes == 0)) {
+        cph_tts_set_deadline(d->tts, 0);
         out->canned = CPH_CANNED_NO_VOICE; /* reply mood / motions stay valid */
         return;
+    }
+    cph_tts_set_deadline(d->tts, 0);
+    if (!out->tts.partial) {
+        voiced_add(out, out->llm.reply.speech, out->llm.reply.speech_len);
     }
     out->tts_ttfb_ms = out->tts.ttfb_ms;
     if (out->tts.first_audio_at != 0) {
@@ -65,7 +113,7 @@ static void answer(const cph_dialog_t *d, const cph_context_t *ctx, const char *
     }
 }
 
-/* Synthesises one segment into the sink (TTS on the dialogue's own transport). */
+/* Synthesises one segment into the sink (TTS on the dialogue's own transport), never past the cap. */
 static void synth_segment(cph_dialog_result_t *out, const char *text, size_t len)
 {
     const cph_dialog_t *d = out->dlg;
@@ -73,12 +121,18 @@ static void synth_segment(cph_dialog_result_t *out, const char *text, size_t len
     if (out->tts_dead) {
         return;
     }
+    if (cap_left(d, out) == 0) {
+        out->tts_skipped++; /* no new TTS request once the turn cap is reached */
+        return;
+    }
     out->tts_called = true;
+    cph_tts_set_deadline(d->tts, out->cap_at);
     if (cph_tts_speak_ctx(d->tts, text, len, out->spoken_len > 0 ? out->spoken : NULL, out->sink, r) != CPH_OK) {
         r->audio_bytes = 0;
         r->outcome = CPH_OUT_BUILD_ERROR;
     }
-    if (out->tts_segments == 0) {
+    cph_tts_set_deadline(d->tts, 0);
+    if (out->tts_segments == 0 && !out->tts_ws_used) {
         out->tts = *r;
         out->tts_ttfb_ms = r->ttfb_ms;
         if (r->first_audio_at != 0) {
@@ -95,11 +149,32 @@ static void synth_segment(cph_dialog_result_t *out, const char *text, size_t len
     out->tts_segments++;
     if (r->audio_bytes == 0 && r->outcome != CPH_OUT_OK) {
         out->tts_dead = true;
+    } else if (r->partial || r->outcome != CPH_OUT_OK) {
+        out->tts_dead = true; /* cut after audio started: the rest is not voiced */
+        out->tts.partial = true;
+    } else {
+        voiced_add(out, text, len);
     }
     if (out->spoken_len + len + 1 < sizeof(out->spoken)) {
         memcpy(out->spoken + out->spoken_len, text, len);
         out->spoken_len += len;
         out->spoken[out->spoken_len] = '\0';
+    }
+}
+
+static void queue_segment(cph_dialog_result_t *out, const char *text, size_t len)
+{
+    if (out->seg_q_len + len > sizeof(out->seg_q) - 1u) {
+        out->seg_q_dropped++; /* cannot happen with the speech caps; counted, never silently */
+        return;
+    }
+    memcpy(out->seg_q + out->seg_q_len, text, len);
+    out->seg_q_len = (uint16_t)(out->seg_q_len + len);
+    out->seg_q[out->seg_q_len] = '\0';
+    if (out->seg_q_n < CPH_DIALOG_SEG_QUEUE) {
+        out->seg_q_end[out->seg_q_n++] = (uint16_t)out->seg_q_len;
+    } else {
+        out->seg_q_end[CPH_DIALOG_SEG_QUEUE - 1u] = (uint16_t)out->seg_q_len; /* merge into the last entry */
     }
 }
 
@@ -110,48 +185,40 @@ static void synth_segment(cph_dialog_result_t *out, const char *text, size_t len
  *     LLM's deadline or stall clock; the LLM data meanwhile waits in the TCP buffers;
  *   - every later segment only goes into the bounded queue of this turn (out->seg_q) and the callback
  *     returns at once, so the LLM stream is read at network speed; the queue is spoken by the turn
- *     itself after the LLM stream ended (finish-reading-then-speak), bounded by the turn deadline.
+ *     itself after the LLM stream ended (finish-reading-then-speak), bounded by the turn cap.
  */
 static bool speak_segment(void *user, const char *text, size_t len, uint32_t index)
 {
     cph_dialog_result_t *out = (cph_dialog_result_t *)user;
     (void)index;
-    if (out->tts_segments == 0 && out->seg_q_n == 0 && !out->tts_dead) {
+    if (out->tts_segments == 0 && out->seg_q_n == 0 && !out->tts_dead && !out->tts_ws_used) {
         synth_segment(out, text, len);
         return true; /* keep receiving: later segments are queued even if this TTS failed */
     }
-    if (out->seg_q_len + len > sizeof(out->seg_q) - 1u) {
-        out->seg_q_dropped++; /* cannot happen with the speech caps; counted, never silently */
-        return true;
-    }
-    memcpy(out->seg_q + out->seg_q_len, text, len);
-    out->seg_q_len = (uint16_t)(out->seg_q_len + len);
-    out->seg_q[out->seg_q_len] = '\0';
-    if (out->seg_q_n < CPH_DIALOG_SEG_QUEUE) {
-        out->seg_q_end[out->seg_q_n++] = (uint16_t)out->seg_q_len;
-    } else {
-        out->seg_q_end[CPH_DIALOG_SEG_QUEUE - 1u] = (uint16_t)out->seg_q_len; /* merge into the last entry */
-    }
+    queue_segment(out, text, len);
     return true;
 }
 
-/* Speaks the queued segments after the LLM stream ended, within the turn deadline. */
+/* Speaks the queued segments after the LLM stream ended, never past the turn cap. */
 static void drain_queue(const cph_dialog_t *d, cph_dialog_result_t *out)
 {
-    uint32_t limit = d->turn_deadline_ms != 0 ? d->turn_deadline_ms : 30000u;
     size_t i, start = 0;
     for (i = 0; i < out->seg_q_n; i++) {
         size_t end = out->seg_q_end[i];
         if (out->tts_dead) {
+            out->tts_skipped += (uint32_t)(out->seg_q_n - i); /* TTS died / was cut: the rest is not voiced */
             break;
         }
-        if (dnow(d) - out->speech_end_ms >= limit) {
-            out->tts_skipped = (uint32_t)(out->seg_q_n - i); /* turn deadline: the rest is not voiced */
+        if (cap_left(d, out) == 0) {
+            out->tts_skipped += (uint32_t)(out->seg_q_n - i); /* turn cap: the rest is not voiced */
+            out->tts.partial = out->tts.audio_bytes > 0;
             break;
         }
         synth_segment(out, out->seg_q + start, end - start);
         start = end;
     }
+    out->seg_q_n = 0;
+    out->seg_q_len = 0;
 }
 
 /* ---- TTS over WebSocket (one session per reply) ---- */
@@ -183,26 +250,55 @@ static void ws_account(cph_dialog_result_t *out)
     }
     if (w->sink_refused) {
         out->tts_dead = true;
+        out->tts.partial = true; /* audio was dropped by the sink */
     }
 }
 
-/* The socket failed. Before any audio: everything sent so far is voiced over HTTP and the rest of the
- * reply follows over HTTP. After audio started: the reply stays partial - a sentence is never restarted. */
+/* segments heard over the socket: all of them when the session completed with nothing dropped.
+ * Otherwise an estimate without alignment data (which audio belongs to which sentence is not known):
+ * segment i counts only when audio still arrived after segment i+1 had been sent, i.e. the sentence in
+ * progress at the failure is never counted. A lower bound: the history may under-report, never claim
+ * a sentence the user did not hear start. */
+static void ws_voiced(cph_dialog_result_t *out, bool complete)
+{
+    const cph_tts_ws_t *w = out->dlg->tts_ws;
+    size_t i, start = 0;
+    for (i = 0; i < out->ws_seg_n; i++) {
+        if (!complete && (i + 1u >= out->ws_seg_n || out->ws_seg_mark[i + 1u] >= w->audio_messages)) {
+            break;
+        }
+        voiced_add(out, out->tts_ws_text + start, out->ws_seg_end[i] - start);
+        start = out->ws_seg_end[i];
+    }
+}
+
+/* The socket failed. Before any audio: the segments sent so far are voiced over HTTP one by one (each
+ * within the TTS input limit) and the rest of the reply follows over HTTP - unless the cap has passed.
+ * After audio started: partial, a sentence is never restarted. */
 static void ws_failed(cph_dialog_result_t *out, cph_ws_err_t e)
 {
     cph_tts_ws_t *w = out->dlg->tts_ws;
+    size_t i, start = 0;
     out->tts_ws_err = e;
     out->tts_ws_off = true;
+    cph_tts_ws_abort(w);
     if (w->audio_bytes > 0) {
-        cph_tts_ws_abort(w);
         out->tts_dead = true;
+        out->tts.partial = true;
+        ws_voiced(out, false); /* review 3 #9: the history keeps what was heard */
+        out->ws_seg_n = 0;
         return;
     }
-    cph_tts_ws_abort(w);
-    out->tts_ws_fallback = true;
-    if (out->tts_ws_text_len > 0) {
-        synth_segment(out, out->tts_ws_text, out->tts_ws_text_len);
+    if (cap_left(out->dlg, out) == 0) {
+        out->tts_skipped += out->ws_seg_n;
+        return; /* no fallback past the cap */
     }
+    out->tts_ws_fallback = true;
+    for (i = 0; i < out->ws_seg_n; i++) {
+        queue_segment(out, out->tts_ws_text + start, out->ws_seg_end[i] - start);
+        start = out->ws_seg_end[i];
+    }
+    out->ws_seg_n = 0;
 }
 
 static void ws_pump(cph_dialog_result_t *out)
@@ -228,16 +324,23 @@ static bool ws_segment(void *user, const char *text, size_t len, uint32_t index)
     if (out->tts_dead) {
         return true;
     }
+    if (cap_left(d, out) == 0) {
+        out->tts_skipped++;
+        return true;
+    }
     if (!out->tts_ws_off && !d->tts_ws->open) {
         ws_open(d, out);
     }
     if (out->tts_ws_off) {
         return speak_segment(user, text, len, index); /* HTTP path (first now, rest queued) */
     }
-    if (out->tts_ws_text_len + len < sizeof(out->tts_ws_text)) {
+    if (out->tts_ws_text_len + len < sizeof(out->tts_ws_text) && out->ws_seg_n < CPH_DIALOG_SEG_QUEUE) {
         memcpy(out->tts_ws_text + out->tts_ws_text_len, text, len);
         out->tts_ws_text_len += len;
         out->tts_ws_text[out->tts_ws_text_len] = '\0';
+        out->ws_seg_end[out->ws_seg_n] = (uint16_t)out->tts_ws_text_len;
+        out->ws_seg_mark[out->ws_seg_n] = d->tts_ws->audio_messages;
+        out->ws_seg_n++;
     }
     out->tts_ws_used = true;
     out->tts_called = true;
@@ -257,10 +360,9 @@ static void ws_idle(void *user)
     ws_pump((cph_dialog_result_t *)user);
 }
 
-/* after the LLM stream: end of input, drain the rest of the audio within the turn deadline */
+/* after the LLM stream: end of input, drain the rest of the audio until the cap */
 static void ws_complete(const cph_dialog_t *d, cph_dialog_result_t *out)
 {
-    uint32_t limit = d->turn_deadline_ms != 0 ? d->turn_deadline_ms : 30000u, el = dnow(d) - out->speech_end_ms;
     cph_ws_err_t e;
     if (out->tts_ws_off || !d->tts_ws->open) {
         return;
@@ -269,11 +371,16 @@ static void ws_complete(const cph_dialog_t *d, cph_dialog_result_t *out)
         cph_tts_ws_close_unused(d->tts_ws); /* silent / empty answer: nothing generated */
         return;
     }
-    e = cph_tts_ws_finish(d->tts_ws, out->sink, el < limit ? limit - el : 1u);
+    e = cph_tts_ws_finish(d->tts_ws, out->sink, cap_left(d, out) > 0 ? cap_left(d, out) : 1u);
+    ws_account(out);
     if (e != CPH_WS_OK) {
         ws_failed(out, e);
+    } else {
+        ws_voiced(out, !d->tts_ws->sink_refused);
+        if (d->tts_ws->sink_refused) {
+            out->tts.partial = true;
+        }
     }
-    ws_account(out);
 }
 
 static void answer_stream(const cph_dialog_t *d, const cph_context_t *ctx, const char *text, size_t len,
@@ -291,7 +398,7 @@ static void answer_stream(const cph_dialog_t *d, const cph_context_t *ctx, const
     out->sink = sink;
     out->speech_end_ms = speech_end;
     out->llm_streamed = true;
-    memset(&cb, 0, sizeof(cb));
+    cph_stream_callbacks_init(&cb);
     cb.on_segment = ws_mode(d) ? ws_segment : speak_segment;
     cb.on_idle = ws_mode(d) ? ws_idle : NULL;
     cb.user = out;
@@ -301,15 +408,15 @@ static void answer_stream(const cph_dialog_t *d, const cph_context_t *ctx, const
     }
     t0 = dnow(d);
     out->llm_called = true;
+    cph_harness_set_deadline(d->llm, out->cap_at);
     st = cph_harness_ask_stream(d->llm, d->stream_state, ctx, text, len, &cb, &out->llm);
+    cph_harness_set_deadline(d->llm, 0);
     out->llm_ms = dnow(d) - t0;
     if (st == CPH_OK && out->llm.source == CPH_SRC_LLM) {
         if (ws_mode(d)) {
             ws_complete(d, out);
         }
         drain_queue(d, out); /* every delivered segment (also of a partial answer) is the robot's answer */
-    } else if (ws_mode(d) && d->tts_ws->open) {
-        cph_tts_ws_close_unused(d->tts_ws); /* pre-opened, answer canned: closed without any text */
     }
     if (st != CPH_OK) {
         set_canned(out, st == CPH_ERR_INPUT ? CPH_CANNED_NOT_HEARD : CPH_CANNED_BROKEN);
@@ -329,8 +436,11 @@ static void answer_stream(const cph_dialog_t *d, const cph_context_t *ctx, const
         out->canned = out->llm.canned_phrase;
         return;
     }
-    if (out->tts_called && out->tts.audio_bytes == 0 && out->tts_dead) {
-        out->canned = CPH_CANNED_NO_VOICE; /* nothing was heard; mood / motions of a full reply stay */
+    if (out->tts_called && out->tts.audio_bytes == 0 && (out->tts_dead || out->tts_skipped > 0)) {
+        /* nothing was heard; mood / motions of a full reply stay */
+        out->canned = out->tts_skipped > 0 && !out->tts_dead ? CPH_CANNED_TOO_SLOW : CPH_CANNED_NO_VOICE;
+    } else if (!out->tts_called && out->tts_skipped > 0 && out->llm.reply.speech_len > 0) {
+        out->canned = CPH_CANNED_TOO_SLOW;
     }
 }
 
@@ -359,18 +469,69 @@ static void answer_any(const cph_dialog_t *d, const cph_context_t *ctx, const ch
     }
 }
 
+/* Common checks + clean start of every turn variant (review 3 #4 / #11 / #13). */
+static cph_status_t turn_begin(const cph_dialog_t *d, const cph_audio_sink_t *sink, cph_dialog_result_t *out,
+                               bool stream)
+{
+    if (d == NULL || d->magic != CPH_DIALOG_MAGIC || d->stt == NULL || d->llm == NULL || d->tts == NULL ||
+        d->clock.now_ms == NULL || !cph_audio_sink_valid(sink) || out == NULL || (stream && d->stream_state == NULL) ||
+        (ws_mode(d) && cph_tts_ws_cfg_validate(d->tts_ws_cfg) != CPH_OK)) {
+        return CPH_ERR_ARG;
+    }
+    if (d->tts->cfg.max_text_bytes < d->llm->cfg.limits.speech_max_bytes) {
+        /* review 3 #11: every speech the validator accepts must fit one TTS request (the non-streaming
+         * turn and the WebSocket -> HTTP fallback voice whole segments / replies) */
+        return CPH_ERR_CONFIG;
+    }
+    init_out(out);
+    out->dlg = d;
+    out->sink = sink;
+    if (ws_mode(d) && d->tts_ws->open) {
+        cph_tts_ws_abort(d->tts_ws); /* a session left over from an earlier turn is never reused */
+    }
+    return CPH_OK;
+}
+
+/* The single exit of every turn variant: releases the turn's resources whatever happened. */
+static void turn_end(const cph_dialog_t *d, cph_dialog_result_t *out, uint32_t speech_end)
+{
+    if (ws_mode(d) && d->tts_ws->open) {
+        if (out->tts_ws_text_len == 0) {
+            cph_tts_ws_close_unused(d->tts_ws); /* pre-opened, never used: closed without any text */
+        } else {
+            cph_tts_ws_abort(d->tts_ws);
+        }
+    }
+    out->seg_q_n = 0;
+    out->seg_q_len = 0;
+    out->ws_seg_n = 0;
+    cph_harness_set_deadline(d->llm, 0);
+    cph_tts_set_deadline(d->tts, 0);
+    /* review 3 #9: the history keeps what was actually voiced */
+    if (out->llm_called && out->llm.source == CPH_SRC_LLM && out->llm.reply.speech_len > 0 &&
+        (out->voiced_len != out->llm.reply.speech_len || memcmp(out->voiced, out->llm.reply.speech, out->voiced_len) != 0)) {
+        out->history_trimmed = cph_harness_history_replace_last(d->llm, out->voiced, out->voiced_len);
+    }
+    out->total_ms = dnow(d) - speech_end;
+}
+
 static cph_status_t turn_rest(const cph_dialog_t *d, const cph_audio_source_t *audio, uint32_t speech_end_ms,
                               const cph_context_t *ctx, const cph_audio_sink_t *sink, cph_dialog_result_t *out,
                               bool stream)
 {
-    if (d == NULL || d->stt == NULL || d->llm == NULL || d->tts == NULL || d->clock.now_ms == NULL || audio == NULL ||
-        sink == NULL || out == NULL || (stream && d->stream_state == NULL)) {
+    cph_status_t st;
+    if (audio == NULL) {
         return CPH_ERR_ARG;
     }
-    init_out(out);
+    st = turn_begin(d, sink, out, stream);
+    if (st != CPH_OK) {
+        return st;
+    }
     if (speech_end_ms == 0) {
         speech_end_ms = dnow(d);
     }
+    out->speech_end_ms = speech_end_ms;
+    out->cap_at = speech_end_ms + cap_ms(d);
     out->stt_path = CPH_STT_PATH_REST;
     if (!rest_stt(d, audio, out)) {
         out->stt_ms = dnow(d) - speech_end_ms;
@@ -379,7 +540,7 @@ static cph_status_t turn_rest(const cph_dialog_t *d, const cph_audio_source_t *a
         out->stt_ms = dnow(d) - speech_end_ms;
         answer_any(d, ctx, out->stt.text, out->stt.text_len, speech_end_ms, sink, out, stream);
     }
-    out->total_ms = dnow(d) - speech_end_ms;
+    turn_end(d, out, speech_end_ms);
     return CPH_OK;
 }
 
@@ -481,12 +642,15 @@ static cph_status_t turn_live(const cph_dialog_t *d, const cph_live_audio_t *a, 
     uint8_t *buf = out != NULL ? out->live_buf : NULL; /* 100 ms at 16 kHz mono PCM16, off the stack */
     uint32_t t_start, speech_end, max_ms;
     bool eos = false, have_text = false;
-    if (d == NULL || d->stt == NULL || d->llm == NULL || d->tts == NULL || d->clock.now_ms == NULL ||
-        d->live_cfg == NULL || d->live == NULL || a == NULL || a->read == NULL || a->keep == NULL || sink == NULL ||
-        out == NULL || (stream && d->stream_state == NULL)) {
+    cph_status_t st;
+    if (d == NULL || d->live_cfg == NULL || d->live == NULL || a == NULL || a->magic != CPH_LIVE_AUDIO_MAGIC ||
+        a->read == NULL || a->keep == NULL) {
         return CPH_ERR_ARG;
     }
-    init_out(out);
+    st = turn_begin(d, sink, out, stream);
+    if (st != CPH_OK) {
+        return st;
+    }
     memset(&c, 0, sizeof(c));
     c.d = d;
     c.a = a;
@@ -495,7 +659,6 @@ static cph_status_t turn_live(const cph_dialog_t *d, const cph_live_audio_t *a, 
     t_start = dnow(d);
     c.live = open_session(&c) || open_session(&c); /* one retry */
     out->stt_path = c.live ? CPH_STT_PATH_LIVE : CPH_STT_PATH_REST_FALLBACK;
-    out->dlg = d;
     if (stream && ws_mode(d) && d->tts_ws_preopen) {
         /* the TTS handshake happens while the user is still speaking (the microphone queue holds the
          * audio meanwhile), i.e. off the critical path of the reply */
@@ -525,6 +688,8 @@ static cph_status_t turn_live(const cph_dialog_t *d, const cph_live_audio_t *a, 
         }
     }
     speech_end = dnow(d);
+    out->speech_end_ms = speech_end;
+    out->cap_at = speech_end + cap_ms(d);
     if (c.live) {
         cph_ws_err_t e = cph_stt_stream_finish(d->live, forward_event, &c);
         if (e == CPH_WS_OK) {
@@ -549,13 +714,10 @@ static cph_status_t turn_live(const cph_dialog_t *d, const cph_live_audio_t *a, 
     out->stt_ms = dnow(d) - speech_end;
     if (!have_text) {
         set_canned(out, CPH_CANNED_NOT_HEARD);
-        if (out->tts_ws_preopened && d->tts_ws->open) {
-            cph_tts_ws_close_unused(d->tts_ws); /* nothing to say: closed without any text */
-        }
     } else {
         answer_any(d, ctx, out->stt.text, out->stt.text_len, speech_end, sink, out, stream);
     }
-    out->total_ms = dnow(d) - speech_end;
+    turn_end(d, out, speech_end); /* also releases a pre-opened TTS socket on every early exit */
     return CPH_OK;
 }
 

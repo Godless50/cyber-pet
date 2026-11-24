@@ -172,16 +172,115 @@ static void begin_value(cph_jscan_t *s, char c)
     }
 }
 
+/* The span tracker: the same rules as balanced_object_len / balanced_array_len / cph_json_within_limits
+ * of the batch extraction. Returns 1 when the span closed with this char, -1 when it is unbalanced
+ * (the batch extraction gives up on the whole text), 0 otherwise. */
+static int span_char(cph_jscan_t *s, char c)
+{
+    if (s->span_in_str) {
+        if (s->span_esc) {
+            s->span_esc = false;
+        } else if (c == '\\') {
+            s->span_esc = true;
+        } else if (c == '"') {
+            s->span_in_str = false;
+        }
+        return 0;
+    }
+    if (c == '"') {
+        s->span_in_str = true;
+    } else if (c == '{' || c == '[') {
+        if (++s->span_depth > CPH_JSON_MAX_DEPTH) {
+            s->span_complex = true;
+        }
+        s->span_values++;
+    } else if (c == '}' || c == ']') {
+        if (--s->span_depth == 0) {
+            return s->span_is_object && c != '}' ? -1 : 1;
+        }
+    } else if (c == ',') {
+        s->span_values++;
+    }
+    if (s->span_values > CPH_JSON_MAX_VALUES) {
+        s->span_complex = true;
+    }
+    return 0;
+}
+
+/* back to the prose between top-level values (a rejected candidate never emitted anything) */
+static void next_candidate(cph_jscan_t *s)
+{
+    s->state = CPH_JS_BEFORE;
+    s->depth = 0;
+    s->in_str = false;
+    s->esc = false;
+    s->uni_left = 0;
+    s->hi_surrogate = 0;
+    s->expect_low = false;
+    s->key_len = 0;
+    s->key[0] = '\0';
+    s->key_overflow = false;
+    s->target = false;
+}
+
+static void scan_char(cph_jscan_t *s, char c);
+
 void cph_jscan_feed(cph_jscan_t *s, const char *text, size_t len)
 {
     size_t i;
-    for (i = 0; i < len; i++) {
+    for (i = 0; i < len && s->state != CPH_JS_ERROR; i++) {
         char c = text[i];
+        int span;
+        if (s->state == CPH_JS_DONE) {
+            return;
+        }
+        if (s->state == CPH_JS_BEFORE) {
+            if (c == '[' || c == '{') {
+                if (c == '{' && s->candidates >= 8u) {
+                    s->state = CPH_JS_ERROR; /* the batch extraction considers 8 objects at most */
+                    return;
+                }
+                s->span_depth = 1;
+                s->span_values = 2; /* within_limits: 1 + one for the container */
+                s->span_in_str = false;
+                s->span_esc = false;
+                s->span_complex = false;
+                s->span_is_object = c == '{';
+                if (c == '{') {
+                    s->candidates++;
+                    s->state = CPH_JS_KEY_OR_END;
+                } else {
+                    s->state = CPH_JS_SKIP; /* a top-level array is never the reply */
+                }
+            }
+            continue;
+        }
+        span = span_char(s, c);
+        if (span < 0) {
+            s->state = CPH_JS_ERROR;
+            return;
+        }
+        if (s->state != CPH_JS_SKIP) {
+            scan_char(s, c);
+        }
+        if (s->speech_seen) {
+            continue; /* committed to this candidate */
+        }
+        if (s->state == CPH_JS_ERROR || s->span_complex || (s->state == CPH_JS_DONE && span == 0)) {
+            s->state = CPH_JS_SKIP; /* malformed / too complex: skip the rest of its span */
+        }
+        if (span > 0) {
+            next_candidate(s); /* the span ended: an object without speech_ru or a skipped value */
+        }
+    }
+}
+
+static void scan_char(cph_jscan_t *s, char c)
+{
+    {
         switch (s->state) {
         case CPH_JS_BEFORE:
-            if (c == '{') {
-                s->state = CPH_JS_KEY_OR_END;
-            }
+        case CPH_JS_SKIP:
             break;
         case CPH_JS_KEY_OR_END:
             if (is_ws(c)) {

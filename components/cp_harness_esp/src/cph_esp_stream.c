@@ -2,6 +2,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <stdint.h>
 #include <string.h>
 #include <sys/select.h>
 #include <sys/socket.h>
@@ -20,18 +21,18 @@
 #include "lwip/netdb.h"
 #include "lwip/sockets.h"
 #include "lwip/tcpip.h"
+#include "mbedtls/ssl.h"
+#include "sdkconfig.h"
+
+#if !CONFIG_ESP_TLS_USING_MBEDTLS
+#error "cph_esp_stream drives the mbedTLS handshake directly: ESP-TLS must use mbedTLS"
+#endif
 
 static const char *TAG = "cph_esp_st";
 
 static uint32_t now_ms(void)
 {
     return (uint32_t)(esp_timer_get_time() / 1000);
-}
-
-static uint32_t left_ms(uint32_t deadline)
-{
-    int32_t d = (int32_t)(deadline - now_ms());
-    return d > 0 ? (uint32_t)d : 0u;
 }
 
 void cph_esp_stream_init(cph_esp_stream_t *s)
@@ -58,100 +59,103 @@ static void st_close(void *ctx)
     s->fd = -1;
 }
 
-/* select() for readability / writability within timeout_ms. 1 ready, 0 timeout, -1 error. */
-static int wait_fd(int fd, bool for_read, bool for_write, uint32_t timeout_ms)
+/* select() for ONE direction within timeout_ms. 1 ready, 0 timeout, -1 error. */
+static int wait_fd(int fd, bool for_read, uint32_t timeout_ms)
 {
-    fd_set rs, ws;
+    fd_set set;
     struct timeval tv;
     int r;
-    FD_ZERO(&rs);
-    FD_ZERO(&ws);
-    if (for_read) {
-        FD_SET(fd, &rs);
-    }
-    if (for_write) {
-        FD_SET(fd, &ws);
-    }
+    FD_ZERO(&set);
+    FD_SET(fd, &set);
     tv.tv_sec = (time_t)(timeout_ms / 1000u);
     tv.tv_usec = (suseconds_t)((timeout_ms % 1000u) * 1000u);
-    r = select(fd + 1, for_read ? &rs : NULL, for_write ? &ws : NULL, NULL, &tv);
+    r = select(fd + 1, for_read ? &set : NULL, for_read ? NULL : &set, NULL, &tv);
     return r > 0 ? 1 : (r == 0 ? 0 : -1);
 }
 
-/* ---- DNS with a deadline (lwIP callback API, run in the tcpip thread) ---- */
+/* ---- DNS: the module-owned slot pool (review 3 #1 / #7) ---- */
 
+_Static_assert(sizeof(ip_addr_t) <= CPH_CONN_ADDR_MAX, "ip_addr_t must fit a DNS slot");
+
+static portMUX_TYPE s_dns_mux = portMUX_INITIALIZER_UNLOCKED;
+
+static void dns_lock(void *ctx)
+{
+    (void)ctx;
+    portENTER_CRITICAL(&s_dns_mux);
+}
+
+static void dns_unlock(void *ctx)
+{
+    (void)ctx;
+    portEXIT_CRITICAL(&s_dns_mux);
+}
+
+/* static storage, never freed: the lwIP callback may run long after any stream gave up */
+static cph_dns_pool_t s_pool = {.lock = dns_lock, .unlock = dns_unlock, .lock_ctx = NULL};
+
+const cph_dns_pool_t *cph_esp_dns_pool(void)
+{
+    return &s_pool;
+}
+
+/* tcpip thread: the answer goes into the slot named by the token (no pointer is carried) */
 static void dns_found(const char *name, const ip_addr_t *ipaddr, void *arg)
 {
-    cph_esp_dns_t *q = (cph_esp_dns_t *)arg;
-    if (q->state != 1 || name == NULL || strcmp(name, q->host) != 0) {
-        return; /* a late answer for an older query of another host */
-    }
-    if (ipaddr != NULL) {
-        q->addr = *ipaddr;
-        q->state = 2;
-    } else {
-        q->state = 3;
-    }
+    (void)name;
+    cph_dns_pool_complete(&s_pool, (uint32_t)(uintptr_t)arg, ipaddr, ipaddr != NULL ? sizeof(*ipaddr) : 0u);
 }
 
-static void dns_start(void *arg)
+/* tcpip thread: starts the lookup of the slot's host (copied from the slot under the lock) */
+static void dns_start_cb(void *arg)
 {
-    cph_esp_dns_t *q = (cph_esp_dns_t *)arg;
+    uint32_t token = (uint32_t)(uintptr_t)arg;
+    char host[CPH_CONN_HOST_MAX];
     ip_addr_t a;
-    err_t e = dns_gethostbyname(q->host, &a, dns_found, q);
+    err_t e;
+    if (!cph_dns_pool_host(&s_pool, token, host, sizeof(host))) {
+        return; /* cannot happen: a pending slot is freed only by its answer */
+    }
+    e = dns_gethostbyname(host, &a, dns_found, arg);
     if (e == ERR_OK) {
-        q->addr = a;
-        q->state = 2;
+        cph_dns_pool_complete(&s_pool, token, &a, sizeof(a));
     } else if (e != ERR_INPROGRESS) {
-        q->state = 3;
+        cph_dns_pool_complete(&s_pool, token, NULL, 0); /* lwIP will not call dns_found */
     }
 }
 
-static bool resolve(cph_esp_stream_t *s, const char *host, uint32_t deadline, ip_addr_t *out)
+/* ---- platform operations of the core connect state machine (cph_conn) ---- */
+
+static uint32_t op_now(void *ctx)
 {
-    cph_esp_dns_t *q = &s->dns;
-    size_t n = strlen(host);
-    if (n >= sizeof(q->host)) {
+    (void)ctx;
+    return now_ms();
+}
+
+static void op_sleep(void *ctx, uint32_t ms)
+{
+    TickType_t t = pdMS_TO_TICKS(ms);
+    (void)ctx;
+    vTaskDelay(t > 0 ? t : 1); /* at least one tick: never a busy yield loop */
+}
+
+static bool op_literal(void *ctx, const char *host, uint8_t *addr, size_t *addr_len)
+{
+    ip_addr_t a;
+    (void)ctx;
+    if (!ipaddr_aton(host, &a)) {
         return false;
     }
-    if (ipaddr_aton(host, out)) {
-        return true; /* literal address: no lookup */
-    }
-    if (q->state == 1) {
-        /* an earlier query is still outstanding: it may answer into q at any time; only reuse it for the
-         * same host, otherwise rely on the cache */
-        if (strcmp(q->host, host) != 0) {
-            goto cache;
-        }
-    } else {
-        memcpy(q->host, host, n + 1u);
-        q->state = 1;
-        if (tcpip_callback(dns_start, q) != ERR_OK) {
-            q->state = 3;
-        }
-    }
-    while (q->state == 1 && left_ms(deadline) > 0) {
-        vTaskDelay(pdMS_TO_TICKS(10));
-    }
-    if (q->state == 2) {
-        *out = q->addr;
-        q->state = 0;
-        s->cache_valid = true;
-        memcpy(s->cache_host, host, n + 1u);
-        s->cache_addr = *out;
-        return true;
-    }
-    if (q->state == 3) {
-        q->state = 0;
-    }
-cache:
-    if (s->cache_valid && strcmp(s->cache_host, host) == 0) {
-        s->dns_cache_hits++;
-        ESP_LOGW(TAG, "DNS did not answer in time, using the last address of %s", host);
-        *out = s->cache_addr;
-        return true;
-    }
-    return false;
+    memcpy(addr, &a, sizeof(a));
+    *addr_len = sizeof(a);
+    return true;
+}
+
+static bool op_dns_start(void *ctx, const char *host, uint32_t token)
+{
+    (void)ctx;
+    (void)host; /* the tcpip thread reads the slot's own copy */
+    return tcpip_callback(dns_start_cb, (void *)(uintptr_t)token) == ERR_OK;
 }
 
 static int to_sockaddr(const ip_addr_t *a, uint16_t port, struct sockaddr_storage *ss, socklen_t *len)
@@ -177,124 +181,164 @@ static int to_sockaddr(const ip_addr_t *a, uint16_t port, struct sockaddr_storag
     }
 }
 
-static cph_stream_err_t tcp_connect(cph_esp_stream_t *s, const ip_addr_t *a, uint16_t port, uint32_t deadline)
+static int op_tcp_start(void *ctx, const uint8_t *addr, size_t addr_len, uint16_t port)
 {
+    cph_esp_stream_t *s = (cph_esp_stream_t *)ctx;
     struct sockaddr_storage ss;
     socklen_t sl;
-    int fam = to_sockaddr(a, port, &ss, &sl), fd, flags;
+    ip_addr_t a;
+    int fam, fd, flags;
+    if (addr_len != sizeof(a)) {
+        return -1;
+    }
+    memcpy(&a, addr, sizeof(a));
+    fam = to_sockaddr(&a, port, &ss, &sl);
     fd = socket(fam, SOCK_STREAM, IPPROTO_TCP);
     if (fd < 0) {
-        return CPH_ST_IO;
+        return -1;
     }
     flags = fcntl(fd, F_GETFL, 0);
     if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
         close(fd);
-        return CPH_ST_IO;
+        return -1;
     }
-    if (connect(fd, (struct sockaddr *)&ss, sl) < 0 && errno != EINPROGRESS) {
-        close(fd);
-        return CPH_ST_CONNECT;
+    s->fd = fd;
+    if (connect(fd, (struct sockaddr *)&ss, sl) == 0) {
+        return 0;
     }
-    for (;;) {
-        uint32_t l = left_ms(deadline);
-        int w;
-        if (l == 0) {
-            close(fd);
-            return CPH_ST_TIMEOUT;
-        }
-        w = wait_fd(fd, false, true, l < s->io_slice_ms ? l : s->io_slice_ms);
-        if (w < 0) {
-            close(fd);
-            return CPH_ST_CONNECT;
-        }
-        if (w > 0) {
-            int err = 0;
-            socklen_t el = sizeof(err);
-            if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &el) != 0 || err != 0) {
-                close(fd);
-                return CPH_ST_CONNECT;
-            }
-            s->fd = fd;
-            return CPH_ST_OK;
-        }
+    return errno == EINPROGRESS ? 1 : -1;
+}
+
+static int op_tcp_check(void *ctx)
+{
+    cph_esp_stream_t *s = (cph_esp_stream_t *)ctx;
+    int err = 0;
+    socklen_t el = sizeof(err);
+    return getsockopt(s->fd, SOL_SOCKET, SO_ERROR, &err, &el) == 0 && err == 0 ? 0 : -1;
+}
+
+static int op_tls_start(void *ctx, const char *host, uint16_t port)
+{
+    cph_esp_stream_t *s = (cph_esp_stream_t *)ctx;
+    memset(&s->tls_cfg, 0, sizeof(s->tls_cfg));
+    s->tls_cfg.crt_bundle_attach = esp_crt_bundle_attach;
+    s->tls_cfg.common_name = host;  /* SNI + certificate name check against the host, not the IP */
+    s->tls_cfg.non_block = false;   /* the CONNECTING state then skips esp-tls' own select (cph_conn did it) */
+    s->tls_cfg.timeout_ms = (int)s->io_slice_ms;
+    s->tls_host = host;
+    s->tls_port = port;
+    s->tls_first_step = true;
+    s->tls = esp_tls_init();
+    if (s->tls == NULL) {
+        return -1;
+    }
+    if (esp_tls_set_conn_sockfd(s->tls, s->fd) != ESP_OK) {
+        return -1; /* the socket is still ours: st_close closes it */
+    }
+    s->fd_in_tls = true;
+    return esp_tls_set_conn_state(s->tls, ESP_TLS_CONNECTING) == ESP_OK ? 0 : -1;
+}
+
+static void log_tls_error(cph_esp_stream_t *s)
+{
+    esp_tls_error_handle_t eh = NULL;
+    int code = 0, flags = 0;
+    if (esp_tls_get_error_handle(s->tls, &eh) == ESP_OK && eh != NULL) {
+        (void)esp_tls_get_and_clear_last_error(eh, &code, &flags);
+        ESP_LOGW(TAG, "TLS handshake with %s failed (0x%x, flags 0x%x)", s->tls_host, (unsigned)code, (unsigned)flags);
     }
 }
 
-static cph_stream_err_t tls_handshake(cph_esp_stream_t *s, const char *host, uint16_t port, uint32_t deadline)
+/* esp-tls' own completion bookkeeping (dynamic buffers, conn_state DONE): mbedtls_ssl_handshake returns 0
+ * at once when the handshake is over, so this call does no network I/O */
+static int tls_finish(cph_esp_stream_t *s)
 {
-    esp_tls_cfg_t cfg;
-    memset(&cfg, 0, sizeof(cfg));
-    cfg.crt_bundle_attach = esp_crt_bundle_attach;
-    cfg.common_name = host;         /* SNI + certificate name check against the host, not the IP */
-    cfg.non_block = false;          /* the CONNECTING state then skips esp-tls' own select (we did it) */
-    cfg.timeout_ms = (int)s->io_slice_ms;
-    s->tls = esp_tls_init();
-    if (s->tls == NULL) {
-        return CPH_ST_IO;
+    int r = esp_tls_conn_new_async(s->tls_host, (int)strlen(s->tls_host), (int)s->tls_port, &s->tls_cfg, s->tls);
+    if (r != 1) {
+        log_tls_error(s);
+        return -1;
     }
-    if (esp_tls_set_conn_sockfd(s->tls, s->fd) != ESP_OK) {
-        return CPH_ST_IO; /* the socket is still ours: st_close closes it */
-    }
-    s->fd_in_tls = true;
-    if (esp_tls_set_conn_state(s->tls, ESP_TLS_CONNECTING) != ESP_OK) {
-        return CPH_ST_IO;
-    }
-    for (;;) {
-        uint32_t l;
-        int r;
-        if (left_ms(deadline) == 0) {
-            return CPH_ST_TIMEOUT;
-        }
-        /* one step; the socket is non-blocking, so mbedtls_ssl_handshake returns WANT_* instead of waiting */
-        r = esp_tls_conn_new_async(host, (int)strlen(host), (int)port, &cfg, s->tls);
+    return 1;
+}
+
+/*
+ * One handshake step (review 3 #3). The first step goes through esp_tls_conn_new_async (creates the SSL
+ * context with the bundle and SNI, then runs mbedtls_ssl_handshake once); later steps call
+ * mbedtls_ssl_handshake on esp-tls' context directly, because only its return value says WHICH direction
+ * mbedTLS waits for (esp_tls_conn_new_async folds WANT_READ / WANT_WRITE into "0"). After the first step
+ * one direct call (non-blocking, no network wait) learns the direction.
+ */
+static int op_tls_step(void *ctx, cph_conn_dir_t *want)
+{
+    cph_esp_stream_t *s = (cph_esp_stream_t *)ctx;
+    mbedtls_ssl_context *ssl;
+    int r;
+    if (s->tls_first_step) {
+        s->tls_first_step = false;
+        r = esp_tls_conn_new_async(s->tls_host, (int)strlen(s->tls_host), (int)s->tls_port, &s->tls_cfg, s->tls);
         if (r == 1) {
-            return CPH_ST_OK;
+            return 1;
         }
         if (r < 0) {
-            esp_tls_error_handle_t eh = NULL;
-            int code = 0, flags = 0;
-            if (esp_tls_get_error_handle(s->tls, &eh) == ESP_OK && eh != NULL) {
-                (void)esp_tls_get_and_clear_last_error(eh, &code, &flags);
-                ESP_LOGW(TAG, "TLS handshake with %s failed (0x%x, flags 0x%x)", host, (unsigned)code, (unsigned)flags);
-            }
-            return CPH_ST_TLS;
+            log_tls_error(s);
+            return -1;
         }
-        l = left_ms(deadline);
-        if (l == 0) {
-            return CPH_ST_TIMEOUT;
-        }
-        (void)wait_fd(s->fd, true, true, l < s->io_slice_ms ? l : s->io_slice_ms);
     }
+    ssl = (mbedtls_ssl_context *)esp_tls_get_ssl_context(s->tls);
+    if (ssl == NULL) {
+        return -1;
+    }
+    r = mbedtls_ssl_handshake(ssl);
+    if (r == 0) {
+        return tls_finish(s);
+    }
+    if (r == MBEDTLS_ERR_SSL_WANT_READ) {
+        *want = CPH_CONN_WANT_READ;
+        return 0;
+    }
+    if (r == MBEDTLS_ERR_SSL_WANT_WRITE) {
+        *want = CPH_CONN_WANT_WRITE;
+        return 0;
+    }
+    ESP_LOGW(TAG, "TLS handshake with %s failed (mbedtls -0x%04x)", s->tls_host, (unsigned)-r);
+    return -1;
+}
+
+static int op_wait(void *ctx, cph_conn_dir_t dir, uint32_t ms)
+{
+    cph_esp_stream_t *s = (cph_esp_stream_t *)ctx;
+    return wait_fd(s->fd, dir == CPH_CONN_WANT_READ, ms);
+}
+
+static cph_conn_ops_t conn_ops(cph_esp_stream_t *s)
+{
+    cph_conn_ops_t o;
+    o.now_ms = op_now;
+    o.sleep_ms = op_sleep;
+    o.parse_literal = op_literal;
+    o.dns_start = op_dns_start;
+    o.tcp_start = op_tcp_start;
+    o.tcp_check = op_tcp_check;
+    o.tls_start = op_tls_start;
+    o.tls_step = op_tls_step;
+    o.wait = op_wait;
+    o.close = st_close;
+    o.ctx = s;
+    return o;
 }
 
 static cph_stream_err_t st_connect(void *ctx, const char *host, uint16_t port, bool tls, uint32_t timeout_ms)
 {
     cph_esp_stream_t *s = (cph_esp_stream_t *)ctx;
-    uint32_t deadline;
-    ip_addr_t addr;
-    cph_stream_err_t e;
+    cph_conn_ops_t o;
     if (host == NULL || port == 0 || timeout_ms == 0 || timeout_ms > (uint32_t)INT32_MAX || s->io_slice_ms < 10u ||
         s->io_slice_ms > 5000u) {
         return CPH_ST_BAD_ARG;
     }
     st_close(s);
-    deadline = now_ms() + timeout_ms;
-    if (!resolve(s, host, deadline, &addr)) {
-        return left_ms(deadline) == 0 ? CPH_ST_TIMEOUT : CPH_ST_CONNECT;
-    }
-    e = tcp_connect(s, &addr, port, deadline);
-    if (e != CPH_ST_OK) {
-        return e;
-    }
     s->is_tls = tls;
-    if (tls) {
-        e = tls_handshake(s, host, port, deadline);
-        if (e != CPH_ST_OK) {
-            st_close(s);
-            return e;
-        }
-    }
-    return CPH_ST_OK;
+    o = conn_ops(s);
+    return cph_conn_connect(&s_pool, &o, &s->cache, host, port, tls, timeout_ms, s->io_slice_ms, &s->last);
 }
 
 static bool would_block(void)
@@ -311,7 +355,7 @@ static cph_stream_err_t st_read(void *ctx, uint8_t *buf, size_t cap, size_t *got
         return CPH_ST_IO;
     }
     if (!s->is_tls || esp_tls_get_bytes_avail(s->tls) <= 0) {
-        int w = wait_fd(s->fd, true, false, timeout_ms);
+        int w = wait_fd(s->fd, true, timeout_ms);
         if (w == 0) {
             return CPH_ST_TIMEOUT;
         }
@@ -354,7 +398,7 @@ static cph_stream_err_t st_write(void *ctx, const uint8_t *buf, size_t len, size
     if (s->fd < 0 || (s->is_tls && s->tls == NULL)) {
         return CPH_ST_IO;
     }
-    w = wait_fd(s->fd, false, true, timeout_ms);
+    w = wait_fd(s->fd, false, timeout_ms);
     if (w == 0) {
         return CPH_ST_TIMEOUT;
     }

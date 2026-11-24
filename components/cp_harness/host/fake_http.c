@@ -143,6 +143,18 @@ static cph_stream_err_t fh_read(void *ctx, uint8_t *buf, size_t cap, size_t *got
         if (s->cur->stall_at != 0 && s->cur->stall_at < lim) {
             lim = s->cur->stall_at;
         }
+        if (!stalled && s->cur_pos < lim && s->now != NULL && s->read_advance_ms != 0) {
+            if (s->owed_ms == 0) {
+                s->owed_ms = s->read_advance_ms;
+            }
+            if (timeout_ms < s->owed_ms) {
+                *s->now += timeout_ms; /* the chunk is not there yet: the read waits its timeout only */
+                s->owed_ms -= timeout_ms;
+                return CPH_ST_TIMEOUT;
+            }
+            *s->now += s->owed_ms;
+            s->owed_ms = 0;
+        }
         if (!stalled && s->cur_pos < lim) {
             size_t n = s->read_chunk != 0 ? s->read_chunk : 1u + xs(&s->seed) % 64u;
             if (n > cap) {
@@ -154,9 +166,6 @@ static cph_stream_err_t fh_read(void *ctx, uint8_t *buf, size_t cap, size_t *got
             memcpy(buf, s->cur->bytes + s->cur_pos, n);
             s->cur_pos += n;
             *got = n;
-            if (s->now != NULL) {
-                *s->now += s->read_advance_ms;
-            }
             if (s->cur_pos >= s->cur_len) {
                 if (s->cur->close_after || s->close_idle) {
                     s->server_closed = true;

@@ -29,6 +29,7 @@ ENTRY_POINTS = [
     "cph_stt_stream_open", "cph_stt_stream_feed", "cph_stt_stream_poll", "cph_stt_stream_finish",
     "cph_dialog_turn", "cph_dialog_turn_live", "cph_dialog_turn_stream", "cph_dialog_turn_live_stream",
     "cph_tts_ws_open", "cph_tts_ws_poll", "cph_tts_ws_finish",
+    "cph_conn_connect", "cph_dns_pool_complete",
 ]
 
 # caller (function name, GCC clone suffixes stripped) -> callees of its indirect calls.
@@ -64,7 +65,7 @@ INDIRECT = {
     "cph_stt_stream_open": [CLOCK], "cph_stt_stream_feed": [CLOCK], "cph_stt_stream_poll": [CLOCK],
     "cph_stt_stream_finish": [CLOCK, "@user"], "send_text": [CLOCK],
     "cph_ws_abort": ["@stream"], "cph_ws_close": [CLOCK, "@stream"], "cph_ws_connect": [CLOCK, "@stream", "@rng"],
-    "cph_ws_recv": [CLOCK], "cph_ws_send": [CLOCK], "recv_until": [CLOCK, "@stream"],
+    "cph_ws_recv": [CLOCK], "cph_ws_send": [CLOCK], "recv_until": [CLOCK, "@stream", "read_gate"],
     "send_frame": ["@stream", "@rng"], "write_all": [CLOCK, "@stream"],
     # cph_http1 (the device transport): its callbacks (on_chunk / body_read) are accounted by @perform
     "fill": [CLOCK, "@stream"], "take": [], "deliver": ["@user"], "send_body": [], "cph_http1_close": ["@stream"],
@@ -75,6 +76,17 @@ INDIRECT = {
     "cph_tws_scan_finish": ["deliver"], "cph_tws_scan_feed": ["deliver"],
     "cph_tts_ws_poll": [CLOCK], "cph_tts_ws_open": [CLOCK], "cph_tts_ws_send_text": [CLOCK],
     "cph_tts_ws_finish": [CLOCK], "cph_tts_ws_close_unused": [CLOCK], "send_raw": [CLOCK],
+    # sink contract (cph_audio.c): write / space / wait are application callbacks; the clock bounds waits
+    "cph_sink_put": [CLOCK, "@user"], "flush_pending": [CLOCK], "read_gate": [CLOCK],
+    # dialog turn stages: the clock is read for the turn cap (their callees are direct calls)
+    "answer": [CLOCK], "answer_stream": [CLOCK], "turn_end": [CLOCK], "ws_failed": [CLOCK],
+    "synth_segment": [CLOCK], "ws_segment": [CLOCK],
+    # connect state machine (cph_conn.c): every platform operation (DNS start, socket, TLS step, wait,
+    # pool lock) costs the byte-stream budget
+    "cph_conn_connect": ["@stream"], "cph_conn_resolve": ["@stream"], "cph_dns_pool_complete": ["@stream"],
+    "cph_dns_pool_host": ["@stream"],
+    "pool_lock": ["@stream"], "pool_unlock": ["@stream"], "left_ms": [CLOCK, "@stream"], "fail": ["@stream"],
+    "from_cache": [],
 }
 LIBC_HEAVY = {"snprintf", "vsnprintf", "sprintf", "strtod", "strtol", "strtoul", "sscanf", "printf", "fprintf"}
 CJSON_ALLOC = "@alloc"  # every indirect call inside cJSON.c is a global_hooks allocate / deallocate / reallocate

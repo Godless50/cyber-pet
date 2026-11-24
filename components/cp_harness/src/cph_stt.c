@@ -21,6 +21,7 @@
 void cph_stt_cfg_defaults(cph_stt_cfg_t *cfg)
 {
     memset(cfg, 0, sizeof(*cfg));
+    cfg->magic = CPH_CFG_MAGIC;
     cfg->name = "deepgram";
     cfg->base_url = "https://api.deepgram.com";
     cfg->api_key = "";
@@ -301,7 +302,7 @@ cph_status_t cph_stt_init(cph_stt_t *s, const cph_stt_adapter_t *adapter, const 
                           cph_transport_t transport, cph_clock_t clock, uint32_t deadline_ms)
 {
     size_t i;
-    if (s == NULL || cfg == NULL) {
+    if (s == NULL || cfg == NULL || cfg->magic != CPH_CFG_MAGIC) {
         return CPH_ERR_ARG;
     }
     memset(s, 0, sizeof(*s));
@@ -444,8 +445,8 @@ cph_status_t cph_stt_transcribe(cph_stt_t *s, const cph_audio_source_t *audio, c
             memset(a, 0, sizeof(*a));
             a->model_index = (uint8_t)m;
             t0 = s->clock.now_ms(s->clock.ctx);
-            memset(&rq, 0, sizeof(rq));
-            memset(&rs, 0, sizeof(rs));
+            cph_http_request_init(&rq);
+            cph_http_response_init(&rs, NULL, 0);
             memset(&pr, 0, sizeof(pr));
             pr.text = s->text;
             pr.text_cap = sizeof(s->text);

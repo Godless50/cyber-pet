@@ -26,6 +26,7 @@ extern "C" {
 #define CPH_TTS_ERR_BYTES 4096u
 
 typedef struct {
+    uint32_t magic; /* CPH_CFG_MAGIC, set by the *_defaults() function (mandatory) */
     const char *name;
     const char *base_url;   /* default "https://api.elevenlabs.io" */
     const char *api_key;    /* sent as header `auth_header` */
@@ -102,6 +103,7 @@ typedef struct {
     cph_tts_result_t *res;
     uint32_t t_start;
     bool sink_failed;
+    uint32_t abs_deadline_at; /* absolute cap (clock value, 0 = none): cph_tts_set_deadline */
     bool initialised;
 } cph_tts_t;
 
@@ -112,6 +114,9 @@ cph_status_t cph_tts_init(cph_tts_t *t, const cph_tts_adapter_t *adapter, const 
  * CPH_ERR_INPUT for bad text; CPH_OK otherwise (see out->outcome).
  */
 cph_status_t cph_tts_speak(cph_tts_t *t, const char *text, size_t len, const cph_audio_sink_t *sink, cph_tts_result_t *out);
+/* Absolute cap (clock value) for the following speak calls, including time spent waiting for the
+ * sink; 0 = none. The dialogue sets the turn cap here. */
+void cph_tts_set_deadline(cph_tts_t *t, uint32_t at);
 /* Same as cph_tts_speak, with the text already spoken of the same reply (previous_text, may be NULL). */
 cph_status_t cph_tts_speak_ctx(cph_tts_t *t, const char *text, size_t len, const char *previous_text,
                                const cph_audio_sink_t *sink, cph_tts_result_t *out);

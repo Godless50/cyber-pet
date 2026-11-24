@@ -163,6 +163,8 @@ typedef struct {
     bool close_sent;
     uint32_t handshake_ms;
     uint8_t tx_partial; /* internal: a frame is partly on the wire */
+    bool (*read_gate)(void *user); /* optional: false = do not read the stream now (back-pressure) */
+    void *gate_user;
 } cph_ws_t;
 
 /*
@@ -175,8 +177,9 @@ cph_ws_err_t cph_ws_connect(cph_ws_t *ws, cph_stream_t stream, cph_rng_t rng, cp
                             size_t extra_count, size_t max_message, uint32_t timeout_ms);
 /*
  * Sends one unfragmented, masked message (TEXT or BINARY). Returns within timeout_ms plus one stream
- * write slice. CPH_WS_TIMEOUT = busy: nothing of the frame was written, the connection is intact and the
- * caller may retry; CPH_WS_IO = the frame was cut mid-way, the connection was dropped.
+ * write slice. A frame that could not be written completely in time (even if the stream reported that
+ * nothing was accepted: a TLS layer may hold part of a record) drops the connection: CPH_WS_IO. There is
+ * no retryable "busy" result.
  */
 cph_ws_err_t cph_ws_send(cph_ws_t *ws, uint8_t opcode, const uint8_t *data, size_t len, uint32_t timeout_ms);
 /* Waits up to timeout_ms (plus one stream read slice) for the next data message; answers pings, skips
@@ -188,6 +191,9 @@ cph_ws_err_t cph_ws_recv(cph_ws_t *ws, cph_ws_message_t *m, uint32_t timeout_ms)
  * message with m->data = NULL and m->len = its total length. */
 void cph_ws_set_stream_sink(cph_ws_t *ws, void (*on_data)(void *user, const uint8_t *data, size_t len), void *user,
                             uint64_t max_message);
+/* Back-pressure: before every stream read cph_ws_recv asks gate(user); false -> it returns
+ * CPH_WS_TIMEOUT without reading (bytes stay in the socket, TCP flow control slows the server). */
+void cph_ws_set_read_gate(cph_ws_t *ws, bool (*gate)(void *user), void *user);
 /* Close handshake (send close code, wait for the server's close up to timeout_ms), then closes the stream. */
 cph_ws_err_t cph_ws_close(cph_ws_t *ws, uint16_t code, uint32_t timeout_ms);
 /* Drops the connection without a handshake. */

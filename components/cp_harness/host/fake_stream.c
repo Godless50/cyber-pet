@@ -91,6 +91,9 @@ static void fire(fake_ws_server_t *s, size_t i)
 static void check_events(fake_ws_server_t *s, fs_trigger_t trig, const char *text)
 {
     size_t i;
+    if (s->silent) {
+        return; /* a silent peer answers nothing after the handshake */
+    }
     for (i = 0; i < s->nevents && i < FS_MAX_EVENTS; i++) {
         const fs_event_t *e = &s->events[i];
         if (s->fired[i] || e->trig != trig) {
@@ -210,7 +213,7 @@ static void parse_client_frames(fake_ws_server_t *s)
             if (op == 8) {
                 s->client_close_code = len >= 2 ? (p[0] << 8) | p[1] : 1005;
                 s->parsed += hl + (size_t)len;
-                if (s->echo_close) {
+                if (s->echo_close && !s->silent) {
                     uint8_t fr[8], pl[2];
                     pl[0] = (uint8_t)(s->client_close_code == 1005 ? 0x03 : (s->client_close_code >> 8));
                     pl[1] = (uint8_t)(s->client_close_code == 1005 ? 0xE8 : s->client_close_code);
@@ -262,9 +265,19 @@ static cph_stream_err_t fs_read(void *ctx, uint8_t *buf, size_t cap, size_t *got
         s->in_pos = s->in_len = 0; /* drained: reuse the queue */
         fs_push(s, s->flood, s->flood_len);
     }
+    s->reads++;
     if (s->in_pos < s->in_len) {
-        if (s->now != NULL) {
-            *s->now += s->read_advance_ms;
+        if (s->now != NULL && s->read_advance_ms != 0) {
+            if (s->owed_ms == 0) {
+                s->owed_ms = s->read_advance_ms;
+            }
+            if (timeout_ms < s->owed_ms) {
+                *s->now += timeout_ms; /* the next bytes are not there yet: wait the read's timeout only */
+                s->owed_ms -= timeout_ms;
+                return CPH_ST_TIMEOUT;
+            }
+            *s->now += s->owed_ms;
+            s->owed_ms = 0;
         }
         n = s->read_chunk != 0 ? s->read_chunk : 1 + xs(&s->seed) % 64u;
         if (n > cap) {
@@ -294,6 +307,18 @@ static cph_stream_err_t fs_write(void *ctx, const uint8_t *buf, size_t len, size
     *written = 0;
     if (!s->connected || s->dropped) {
         return CPH_ST_IO;
+    }
+    if (s->tls_partial > 0 && s->handshake_done) {
+        size_t k = s->tls_partial < len ? s->tls_partial : len;
+        s->tls_partial = 0;
+        if (s->out_len + k <= FS_OUT_CAP) {
+            memcpy(s->out + s->out_len, buf, k);
+            s->out_len += k;
+        }
+        if (s->now != NULL) {
+            *s->now += timeout_ms;
+        }
+        return CPH_ST_TIMEOUT; /* part of the "record" is on the wire, the caller is told nothing was */
     }
     if (s->write_block && s->handshake_done) {
         if (s->now != NULL) {

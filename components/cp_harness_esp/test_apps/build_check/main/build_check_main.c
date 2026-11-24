@@ -35,7 +35,7 @@ typedef struct {
     cph_harness_t harness;
     cph_esp_transport_t transport;     /* LLM + STT REST */
     cph_esp_transport_t tts_transport; /* TTS: a second connection, used while the LLM stream is open */
-    cph_esp_stream_t stream;           /* live STT WebSocket */
+    cph_esp_stream_t stream;           /* live STT WebSocket (no DNS state inside: may be freed any time) */
     cph_esp_stream_t tts_stream;       /* TTS WebSocket (ElevenLabs stream-input) */
     cph_tts_ws_t tts_ws;
     cph_tts_ws_cfg_t tts_ws_cfg;
@@ -158,7 +158,7 @@ static void turn_task(void *arg)
         cph_dialog_t d;
         cph_live_audio_t mic;
         cph_audio_sink_t spk;
-        memset(&d, 0, sizeof(d));
+        cph_dialog_init(&d);
         d.stt = &a->stt;
         d.llm = &a->harness;
         d.tts = &a->tts;
@@ -176,8 +176,7 @@ static void turn_task(void *arg)
         mic.read = mic_read;
         mic.keep = a->keep;
         mic.keep_cap = sizeof(a->keep);
-        spk.write = speaker_write;
-        spk.user = NULL;
+        cph_audio_sink_init(&spk, speaker_write, NULL);
         /* the robot state comes from the motor board (S3) in firmware; NULL would mean "unknown" and
          * withhold every motion (review M3) */
         a->ctx = cph_context_default();

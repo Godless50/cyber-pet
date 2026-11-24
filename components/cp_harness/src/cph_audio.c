@@ -141,3 +141,53 @@ bool cph_wav_parse(const uint8_t *file, size_t len, cph_pcm_format_t *fmt, size_
     }
     return false;
 }
+
+void cph_audio_sink_init(cph_audio_sink_t *s, bool (*write)(void *user, const uint8_t *pcm, size_t len), void *user)
+{
+    memset(s, 0, sizeof(*s));
+    s->magic = CPH_SINK_MAGIC;
+    s->write = write;
+    s->user = user;
+}
+
+bool cph_audio_sink_valid(const cph_audio_sink_t *s)
+{
+    return s != NULL && s->magic == CPH_SINK_MAGIC && s->write != NULL && (s->wait == NULL || s->space != NULL);
+}
+
+cph_sink_result_t cph_sink_put(const cph_audio_sink_t *s, const uint8_t *p, size_t n, size_t frame, cph_clock_t clock,
+                               uint32_t deadline, size_t *done)
+{
+    *done = 0;
+    if (frame == 0) {
+        frame = 1;
+    }
+    if (s->space == NULL) {
+        if (n > 0 && !s->write(s->user, p, n)) {
+            return CPH_SINK_REFUSED;
+        }
+        *done = n;
+        return CPH_SINK_OK;
+    }
+    while (*done < n) {
+        size_t sp = s->space(s->user), k;
+        int32_t left;
+        sp -= sp % frame;
+        if (sp == 0) {
+            left = (int32_t)(deadline - clock.now_ms(clock.ctx));
+            if (left <= 0 || s->wait == NULL) {
+                return CPH_SINK_FULL;
+            }
+            if (!s->wait(s->user, (uint32_t)left < 50u ? (uint32_t)left : 50u)) {
+                return CPH_SINK_FULL; /* the sink says no space will come (e.g. playback stopped) */
+            }
+            continue;
+        }
+        k = n - *done < sp ? n - *done : sp;
+        if (!s->write(s->user, p + *done, k)) {
+            return CPH_SINK_REFUSED;
+        }
+        *done += k;
+    }
+    return CPH_SINK_OK;
+}

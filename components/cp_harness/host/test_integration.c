@@ -196,7 +196,7 @@ static bool sink_w(void *u, const uint8_t *p, size_t n)
 static cph_dialog_t dialog(void)
 {
     cph_dialog_t d;
-    memset(&d, 0, sizeof(d));
+    cph_dialog_init(&d);
     d.stt = &g_stt;
     d.llm = &g_h;
     d.tts = &g_tts;
@@ -211,8 +211,7 @@ static cph_status_t turn(const cph_context_t *ctx)
     cph_mem_audio_t mem;
     cph_audio_source_t src = cph_mem_audio_source(&mem, g_pcm, sizeof(g_pcm));
     cph_audio_sink_t sk;
-    sk.write = sink_w;
-    sk.user = NULL;
+    cph_audio_sink_init(&sk, sink_w, NULL);
     g_sink_bytes = 0;
     return cph_dialog_turn_stream(&d, &src, 0, ctx, &sk, &g_turn);
 }
@@ -278,7 +277,10 @@ static void test_long_answer_and_turn_deadline(void)
     CHECK_EQ(g_turn.reply->plan_len, 1);
     CHECK(g_turn.tts_skipped > 0);
     CHECK(g_turn.tts_segments + g_turn.tts_skipped == g_turn.llm.segments);
-    CHECK(g_turn.total_ms <= 30000u + 8000u + 1000u); /* deadline + the sentence in progress */
+    CHECK(g_turn.tts.partial); /* the sentence in progress is cut at the cap (review 3 #2) */
+    printf("    8 s/sentence: total %u ms, stt %u ms, over cap %d ms\n", (unsigned)g_turn.total_ms, (unsigned)g_turn.stt_ms, (int)(g_now - g_turn.cap_at));
+    CHECK((int32_t)(g_now - g_turn.cap_at) <= 100); /* the cap + one slice, never cap + a whole sentence */
+    CHECK(g_turn.history_trimmed);
 }
 
 /* the stream dies after sentence 1 (real cph_http1: EOF before Content-Length): partial answer, the
@@ -351,13 +353,12 @@ static cph_status_t live_turn(const cph_context_t *ctx, bool stream)
     d.live_stream = fs_stream(&g_ws_srv);
     d.rng = test_rng(&g_rng);
     d.live = &g_live;
-    memset(&a, 0, sizeof(a));
+    cph_live_audio_init(&a);
     a.read = mic_read;
     a.keep = g_keep;
     a.keep_cap = sizeof(g_keep);
     g_mic_pos = 0;
-    sk.write = sink_w;
-    sk.user = NULL;
+    cph_audio_sink_init(&sk, sink_w, NULL);
     return stream ? cph_dialog_turn_live_stream(&d, &a, ctx, &sk, &g_turn) : cph_dialog_turn_live(&d, &a, ctx, &sk, &g_turn);
 }
 
@@ -387,7 +388,7 @@ static void test_null_context_fails_closed(void)
     const cph_request_t *rq = NULL;
     static cph_result_t res;
     cph_stream_callbacks_t cb;
-    memset(&cb, 0, sizeof(cb));
+    cph_stream_callbacks_init(&cb);
     /* harness: buffered ask */
     setup(k_doc3, false, 200);
     buffered_llm();
@@ -420,8 +421,7 @@ static void test_null_context_fails_closed(void)
         cph_mem_audio_t mem;
         cph_audio_source_t src = cph_mem_audio_source(&mem, g_pcm, sizeof(g_pcm));
         cph_audio_sink_t sk;
-        sk.write = sink_w;
-        sk.user = NULL;
+        cph_audio_sink_init(&sk, sink_w, NULL);
         REQUIRE(cph_dialog_turn(&d, &src, 0, NULL, &sk, &g_turn) == CPH_OK);
         CHECK(g_turn.llm_called);
         CHECK_EQ(g_turn.reply->plan_len, 0);
@@ -538,8 +538,7 @@ static cph_status_t turn_ws(const cph_context_t *ctx)
     d.tts_ws_stream = fs_stream(&g_tws_srv);
     d.tts_ws = &g_tws;
     d.rng = test_rng(&g_rng2);
-    sk.write = sink_w;
-    sk.user = NULL;
+    cph_audio_sink_init(&sk, sink_w, NULL);
     g_sink_bytes = 0;
     return cph_dialog_turn_stream(&d, &src, 0, ctx, &sk, &g_turn);
 }
@@ -643,13 +642,12 @@ static void test_ws_preopen_then_canned(void)
     d.tts_ws_stream = fs_stream(&g_tws_srv);
     d.tts_ws = &g_tws;
     d.tts_ws_preopen = true;
-    memset(&a, 0, sizeof(a));
+    cph_live_audio_init(&a);
     a.read = mic_read;
     a.keep = g_keep;
     a.keep_cap = sizeof(g_keep);
     g_mic_pos = 0;
-    sk.write = sink_w;
-    sk.user = NULL;
+    cph_audio_sink_init(&sk, sink_w, NULL);
     g_sink_bytes = 0;
     REQUIRE(cph_dialog_turn_live_stream(&d, &a, &g_ctx, &sk, &g_turn) == CPH_OK);
     CHECK(g_turn.tts_ws_preopened);
@@ -679,6 +677,498 @@ static void test_ws_preopen_then_canned(void)
     CHECK(g_turn.end_to_first_audio_ms < g_turn.stt_ms + g_turn.llm_first_segment_ms + 300u);
 }
 
+/* ---- review 3 regressions ---- */
+
+/* the dialogue's per-turn resources are released: no open TTS socket, empty queue, no deadlines left */
+static void check_clean(const char *what)
+{
+    CHECK(!g_tws.open);
+    CHECK_EQ(g_turn.seg_q_n, 0);
+    CHECK_EQ(g_turn.ws_seg_n, 0);
+    CHECK_EQ(g_h.call_deadline_at, 0);
+    CHECK_EQ(g_tts.abs_deadline_at, 0);
+    if (g_tws.open || g_turn.seg_q_n != 0 || g_h.call_deadline_at != 0 || g_tts.abs_deadline_at != 0) {
+        printf("    not clean after: %s\n", what);
+    }
+}
+
+/* a live turn with a scripted final transcript; preopen = pre-open the TTS socket while the user speaks */
+static cph_status_t live_turn_x(const char *transcript, bool preopen, bool stream, int stt_connect_failures)
+{
+    static fs_event_t ev[1];
+    static uint8_t fin[1024];
+    static char fin_json[600];
+    cph_dialog_t d = dialog();
+    cph_live_audio_t a;
+    cph_audio_sink_t sk;
+    snprintf(fin_json, sizeof(fin_json),
+             "{\"type\":\"Results\",\"channel_index\":[0,1],\"duration\":0.4,\"start\":0.0,\"is_final\":true,"
+             "\"speech_final\":true,\"from_finalize\":true,\"channel\":{\"alternatives\":[{\"transcript\":\"%s\","
+             "\"confidence\":0.95,\"words\":[]}]},\"metadata\":{\"request_id\":\"r\"}}",
+             transcript);
+    fs_init(&g_ws_srv, &g_now);
+    memset(ev, 0, sizeof(ev));
+    ev[0].trig = FS_ON_TEXT;
+    ev[0].text_contains = "Finalize";
+    ev[0].bytes = fin;
+    ev[0].len = fs_text(fin, fin_json);
+    g_ws_srv.events = ev;
+    g_ws_srv.nevents = 1;
+    g_ws_srv.connect_failures = stt_connect_failures;
+    cph_stt_stream_cfg_defaults(&g_live_cfg);
+    d.live_cfg = &g_live_cfg;
+    d.live_stream = fs_stream(&g_ws_srv);
+    d.rng = test_rng(&g_rng);
+    d.live = &g_live;
+    d.tts_ws_cfg = &g_tws_cfg;
+    d.tts_ws_stream = fs_stream(&g_tws_srv);
+    d.tts_ws = &g_tws;
+    d.tts_ws_preopen = preopen;
+    cph_live_audio_init(&a);
+    a.read = mic_read;
+    a.keep = g_keep;
+    a.keep_cap = sizeof(g_keep);
+    g_mic_pos = 0;
+    cph_audio_sink_init(&sk, sink_w, NULL);
+    g_sink_bytes = 0;
+    return stream ? cph_dialog_turn_live_stream(&d, &a, &g_ctx, &sk, &g_turn)
+                  : cph_dialog_turn_live(&d, &a, &g_ctx, &sk, &g_turn);
+}
+
+/* a REST turn (buffered STT) with the given STT response; ws = use the TTS socket */
+static cph_status_t rest_turn_x(const char *stt_body, bool close_on_request, bool stream)
+{
+    static char resp[700];
+    cph_dialog_t d = dialog();
+    cph_mem_audio_t mem;
+    cph_audio_source_t src = cph_mem_audio_source(&mem, g_pcm, sizeof(g_pcm));
+    cph_audio_sink_t sk;
+    snprintf(resp, sizeof(resp), "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %u\r\n\r\n%s",
+             (unsigned)strlen(stt_body), stt_body);
+    memset(g_stt_script, 0, sizeof(g_stt_script));
+    g_stt_script[0].bytes = resp;
+    g_stt_script[0].close_on_request = close_on_request;
+    fh_init(&g_stt_srv, &g_now, g_stt_script, 1);
+    g_stt_srv.read_chunk = 64;
+    d.tts_ws_cfg = &g_tws_cfg;
+    d.tts_ws_stream = fs_stream(&g_tws_srv);
+    d.tts_ws = &g_tws;
+    d.rng = test_rng(&g_rng2);
+    cph_audio_sink_init(&sk, sink_w, NULL);
+    g_sink_bytes = 0;
+    return stream ? cph_dialog_turn_stream(&d, &src, 0, &g_ctx, &sk, &g_turn)
+                  : cph_dialog_turn(&d, &src, 0, &g_ctx, &sk, &g_turn);
+}
+
+static const char k_stt_empty[] =
+    "{\"metadata\":{\"duration\":0.5},\"results\":{\"channels\":[{\"alternatives\":[{\"transcript\":\"\"}]}]}}";
+
+/* #4 (probe p4): every early exit of all four turn variants leaves nothing behind, and the next turn is
+ * correct (a fresh socket, no stale session). Before: the pre-opened socket stayed open after an empty
+ * live transcript and the next turn failed on it (tts_ws_err = io, HTTP fallback). */
+static void test_r3_early_exits_release(void)
+{
+    int stream, connects;
+    for (stream = 0; stream < 2; stream++) {
+        /* live, pre-opened, empty transcript */
+        setup(k_doc3, false, 200);
+        setup_tws(0);
+        REQUIRE(live_turn_x("", true, stream != 0, 0) == CPH_OK);
+        CHECK_EQ(g_turn.canned, CPH_CANNED_NOT_HEARD);
+        if (stream != 0) { /* only the streaming live turn uses (and pre-opens) the socket */
+            CHECK(g_turn.tts_ws_preopened);
+            CHECK_EQ(g_tws_srv.client_close_code, 1000); /* closed cleanly, no text */
+        }
+        check_clean("live empty transcript");
+        /* live, pre-opened, the STT socket cannot connect */
+        setup(k_doc3, false, 200);
+        setup_tws(0);
+        (void)live_turn_x("Привет!", true, stream != 0, 100);
+        check_clean("live stt connect failure");
+        /* REST, STT transport error / empty transcript */
+        setup(k_doc3, false, 200);
+        setup_tws(0);
+        (void)rest_turn_x(k_stt_body, true, stream != 0);
+        CHECK(!g_turn.llm_called);
+        check_clean("rest stt failure");
+        setup(k_doc3, false, 200);
+        setup_tws(0);
+        REQUIRE(rest_turn_x(k_stt_empty, false, stream != 0) == CPH_OK);
+        CHECK_EQ(g_turn.canned, CPH_CANNED_NOT_HEARD);
+        check_clean("rest empty transcript");
+        /* a canned LLM answer and a sound-only answer */
+        setup("{\"speech_ru\":\"\",\"mood\":\"happy\",\"local_sfx\":\"purr\",\"motion_plan\":[]}", false, 200);
+        setup_tws(0);
+        REQUIRE(live_turn_x("Привет!", true, stream != 0, 0) == CPH_OK);
+        check_clean("sound-only answer");
+        /* a full turn after a leftover session: the leftover is aborted at turn start, a fresh socket is used */
+        setup(k_doc3, false, 200);
+        setup_tws(0);
+        REQUIRE(cph_tts_ws_open(&g_tws, &g_tws_cfg, fs_stream(&g_tws_srv), test_rng(&g_rng2), clock_iface()) == CPH_WS_OK);
+        connects = g_tws_srv.connects;
+        g_tws_srv.dropped = true; /* the server has long dropped it */
+        fs_init(&g_tws_srv, &g_now);
+        setup_tws(0);
+        REQUIRE(live_turn_x("Привет!", false, true, 0) == CPH_OK);
+        CHECK_EQ(g_turn.tts_ws_err, CPH_WS_OK);
+        CHECK(!g_turn.tts_ws_fallback);
+        CHECK(g_turn.tts_ws_used);
+        CHECK_EQ(g_turn.reply->plan_len, 1);
+        CHECK_EQ(g_tws_srv.connects, 1);
+        CHECK(connects == 1);
+        check_clean("after a leftover session");
+    }
+}
+
+/* #2 (probe p2): the TTS socket takes the text and never answers. The reply falls back to HTTP about
+ * first_audio_timeout_ms (2.5 s) after the first text and the whole turn stays inside the cap.
+ * Before: fallback after the 30 s turn deadline, total 31.8 s. */
+static void test_r3_silent_tts_socket(void)
+{
+    setup(k_doc3, false, 1800);
+    setup_tws(0);
+    g_tws_srv.silent = true;
+    REQUIRE(turn_ws(&g_ctx) == CPH_OK);
+    printf("    silent ws: total %u ms, fallback %d, http tts %u, sink %u B, over cap %d ms\n", (unsigned)g_turn.total_ms,
+           g_turn.tts_ws_fallback, (unsigned)g_tts_srv.requests, (unsigned)g_sink_bytes, (int)(g_now - g_turn.cap_at));
+    CHECK(g_turn.tts_ws_fallback);
+    CHECK(g_tws.no_audio_in_time);
+    CHECK_EQ(g_tts_srv.requests, 3); /* the three sentences, one HTTP request each */
+    CHECK_EQ(g_sink_bytes, 3u * 3200u);
+    CHECK(g_turn.total_ms < 2500u + 3u * 1800u + 2000u);
+    CHECK((int32_t)(g_now - g_turn.cap_at) <= 0);
+    CHECK_STR(g_turn.spoken, g_turn.llm.reply.speech);
+    check_clean("silent socket");
+    /* a short cap: no HTTP request is started past it and the turn ends at cap + one slice */
+    setup(k_doc3, false, 1800);
+    setup_tws(0);
+    g_tws_srv.silent = true;
+    {
+        cph_dialog_t d = dialog();
+        cph_mem_audio_t mem;
+        cph_audio_source_t src = cph_mem_audio_source(&mem, g_pcm, sizeof(g_pcm));
+        cph_audio_sink_t sk;
+        d.tts_ws_cfg = &g_tws_cfg;
+        d.tts_ws_stream = fs_stream(&g_tws_srv);
+        d.tts_ws = &g_tws;
+        d.rng = test_rng(&g_rng2);
+        d.turn_deadline_ms = 4000;
+        cph_audio_sink_init(&sk, sink_w, NULL);
+        g_sink_bytes = 0;
+        REQUIRE(cph_dialog_turn_stream(&d, &src, 0, &g_ctx, &sk, &g_turn) == CPH_OK);
+    }
+    printf("    silent ws, cap 4 s: total %u ms, http tts %u, skipped %u, over cap %d ms\n", (unsigned)g_turn.total_ms,
+           (unsigned)g_tts_srv.requests, (unsigned)g_turn.tts_skipped, (int)(g_now - g_turn.cap_at));
+    CHECK((int32_t)(g_now - g_turn.cap_at) <= 100);
+    CHECK(g_turn.tts_skipped > 0);
+    check_clean("silent socket, short cap");
+}
+
+/* a slow speaker: write() blocks for the playback time of what it takes (a sink that breaks the "do not
+ * block" rule - the worst case) */
+static bool sink_block(void *u, const uint8_t *p, size_t n)
+{
+    (void)u;
+    (void)p;
+    g_sink_bytes += n;
+    g_now += (uint32_t)(n / 32u);
+    return true;
+}
+/* a well-behaved speaker queue of 6400 bytes drained at 32 B/ms */
+static size_t g_spk_q;
+static unsigned g_spk_over;
+static bool spk_write(void *u, const uint8_t *p, size_t n)
+{
+    (void)u;
+    (void)p;
+    if (g_spk_q + n > 6400u) {
+        g_spk_over++;
+    }
+    g_spk_q += n;
+    g_sink_bytes += n;
+    return true;
+}
+static size_t spk_space(void *u)
+{
+    (void)u;
+    return g_spk_q < 6400u ? 6400u - g_spk_q : 0;
+}
+static bool spk_wait(void *u, uint32_t ms)
+{
+    (void)u;
+    g_now += ms;
+    g_spk_q = g_spk_q > ms * 32u ? g_spk_q - ms * 32u : 0;
+    return true;
+}
+
+/* #2 / #6 (probe p3): the socket floods audio (200 s, never isFinal) into a slow speaker. The turn ends at
+ * the cap (+ one slice), with a blocking sink and with a back-pressure sink; the reply is partial and the
+ * history keeps only what was voiced. Before: the LLM attempt and the turn ran past the cap (30 s + ...),
+ * 953 088 bytes "played". */
+static void test_r3_flood_slow_sink(void)
+{
+    static uint8_t flood[20000];
+    int mode;
+    for (mode = 0; mode < 2; mode++) {
+        cph_dialog_t d;
+        cph_mem_audio_t mem;
+        cph_audio_source_t src;
+        cph_audio_sink_t sk;
+        setup(k_doc3, false, 200);
+        setup_tws(0);
+        g_tws_srv.flood = flood;
+        g_tws_srv.flood_len = audio_frame(flood, 3200, false);
+        g_tws_srv.flood_max = 2000;
+        g_tws_srv.read_chunk = 4096;
+        g_tws_srv.nevents = 6; /* no isFinal ever */
+        d = dialog();
+        d.tts_ws_cfg = &g_tws_cfg;
+        d.tts_ws_stream = fs_stream(&g_tws_srv);
+        d.tts_ws = &g_tws;
+        d.rng = test_rng(&g_rng2);
+        src = cph_mem_audio_source(&mem, g_pcm, sizeof(g_pcm));
+        if (mode == 0) {
+            cph_audio_sink_init(&sk, sink_block, NULL);
+        } else {
+            cph_audio_sink_init(&sk, spk_write, NULL);
+            sk.space = spk_space;
+            sk.wait = spk_wait;
+            g_spk_q = 0;
+            g_spk_over = 0;
+        }
+        g_sink_bytes = 0;
+        REQUIRE(cph_dialog_turn_stream(&d, &src, 0, &g_ctx, &sk, &g_turn) == CPH_OK);
+        printf("    flood, %s sink: total %u ms, over cap %d ms, played %u B, llm %s, partial %d\n",
+               mode == 0 ? "blocking" : "back-pressure", (unsigned)g_turn.total_ms, (int)(g_now - g_turn.cap_at),
+               (unsigned)g_sink_bytes, cph_outcome_name(g_turn.llm.attempts[0].outcome), g_turn.tts.partial);
+        CHECK((int32_t)(g_now - g_turn.cap_at) <= 100);
+        CHECK(g_sink_bytes <= 32u * 30100u);
+        CHECK(g_turn.tts.partial);
+        CHECK_EQ(g_turn.llm.attempts[0].outcome, CPH_OUT_OK); /* consumer time never fails the provider */
+        CHECK_EQ(g_h.breakers[0].consecutive_failures, 0);
+        if (mode == 1) {
+            CHECK_EQ(g_spk_over, 0);
+        }
+        check_clean("flood");
+    }
+}
+
+/* #9: the socket drops after the first sentence's audio: the history stores what was voiced, marked
+ * "interrupted", not the whole answer */
+static void test_r3_history_voiced(void)
+{
+    const char *u, *as;
+    size_t ul, al;
+    static char hist[2048];
+    setup(k_doc3, false, 200);
+    setup_tws(2);
+    REQUIRE(turn_ws(&g_ctx) == CPH_OK);
+    CHECK(g_turn.tts_dead);
+    CHECK(g_turn.tts.partial);
+    CHECK(g_turn.history_trimmed);
+    REQUIRE(cph_history_get(&g_h.history, cph_history_count(&g_h.history) - 1u, &u, &ul, &as, &al));
+    REQUIRE(al < sizeof(hist));
+    memcpy(hist, as, al);
+    hist[al] = '\0';
+    CHECK(strstr(hist, "\"interrupted\":true") != NULL);
+    CHECK(strstr(hist, "Привет, мой дорогой друг!") != NULL);
+    CHECK(strstr(hist, "прятки") == NULL); /* never voiced */
+    CHECK_EQ(g_turn.voiced_len, strlen("Привет, мой дорогой друг!"));
+    /* a complete turn keeps the whole answer, unmarked */
+    setup(k_doc3, false, 200);
+    setup_tws(0);
+    REQUIRE(turn_ws(&g_ctx) == CPH_OK);
+    CHECK(!g_turn.history_trimmed);
+    REQUIRE(cph_history_get(&g_h.history, cph_history_count(&g_h.history) - 1u, &u, &ul, &as, &al));
+    memcpy(hist, as, al < sizeof(hist) - 1 ? al : sizeof(hist) - 1);
+    hist[al < sizeof(hist) - 1 ? al : sizeof(hist) - 1] = '\0';
+    CHECK(strstr(hist, "interrupted") == NULL);
+    CHECK(strstr(hist, "прятки") != NULL);
+}
+
+/* #11: a TTS input limit smaller than the speech limit is rejected at the turn (the whole-text and the
+ * fallback requests could not carry the answer) */
+static void test_r3_limits_consistent(void)
+{
+    setup(k_doc3, false, 200);
+    setup_tws(0);
+    g_tts.cfg.max_text_bytes = (uint16_t)(g_h.cfg.limits.speech_max_bytes - 1u);
+    CHECK_EQ(turn_ws(&g_ctx), CPH_ERR_CONFIG);
+    g_tts.cfg.max_text_bytes = g_h.cfg.limits.speech_max_bytes;
+    CHECK_EQ(turn_ws(&g_ctx), CPH_OK);
+}
+
+/* #13: the mandatory init functions are checked at the entry points */
+static void test_r3_init_guards(void)
+{
+    cph_dialog_t d;
+    cph_mem_audio_t mem;
+    cph_audio_source_t src;
+    cph_audio_sink_t sk;
+    setup(k_doc3, false, 200);
+    src = cph_mem_audio_source(&mem, g_pcm, sizeof(g_pcm));
+    d = dialog();
+    d.magic = 0; /* a dialogue built without cph_dialog_init */
+    cph_audio_sink_init(&sk, sink_w, NULL);
+    CHECK_EQ(cph_dialog_turn_stream(&d, &src, 0, &g_ctx, &sk, &g_turn), CPH_ERR_ARG);
+    d = dialog();
+    memset(&sk, 0, sizeof(sk));
+    sk.write = sink_w; /* a sink without cph_audio_sink_init */
+    CHECK_EQ(cph_dialog_turn_stream(&d, &src, 0, &g_ctx, &sk, &g_turn), CPH_ERR_ARG);
+    {
+        cph_live_audio_t a;
+        memset(&a, 0, sizeof(a));
+        a.read = mic_read;
+        cph_audio_sink_init(&sk, sink_w, NULL);
+        d.live_cfg = &g_live_cfg;
+        d.live_stream = fs_stream(&g_ws_srv);
+        d.rng = test_rng(&g_rng);
+        d.live = &g_live;
+        CHECK_EQ(cph_dialog_turn_live_stream(&d, &a, &g_ctx, &sk, &g_turn), CPH_ERR_ARG);
+    }
+    {
+        static cph_result_t res;
+        cph_stream_callbacks_t cb;
+        memset(&cb, 0, sizeof(cb));
+        CHECK_EQ(cph_harness_ask_stream(&g_h, &g_st, &g_ctx, "Привет", strlen("Привет"), &cb, &res), CPH_ERR_ARG);
+    }
+    /* requests / responses: every transport rejects structs not built by the init functions */
+    {
+        static char body[64];
+        cph_http_request_t rq;
+        cph_http_response_t rs;
+        memset(&rq, 0, sizeof(rq));
+        rq.url = "https://api.anthropic.com/v1/messages";
+        rq.timeout_ms = 1000;
+        cph_http_response_init(&rs, body, sizeof(body));
+        CHECK_EQ(cph_http1_post(&g_llm_c, &rq, &rs), CPH_TR_BAD_ARG);
+        cph_http_request_init(&rq);
+        rq.url = "https://api.anthropic.com/v1/messages";
+        rq.timeout_ms = 1000;
+        memset(&rs, 0, sizeof(rs));
+        rs.body = body;
+        rs.body_cap = sizeof(body);
+        CHECK_EQ(cph_http1_post(&g_llm_c, &rq, &rs), CPH_TR_BAD_ARG);
+        CHECK_EQ(g_llm_srv.requests, 0); /* nothing was sent */
+    }
+    /* configuration structs: the *_defaults() function is mandatory */
+    {
+        static cph_harness_t h2;
+        cph_harness_config_t hc;
+        cph_tts_ws_cfg_t wc;
+        cph_stt_stream_cfg_t lc;
+        cph_tts_cfg_t tc;
+        cph_stt_cfg_t sc;
+        cph_http1_cfg_t c1;
+        static cph_http1_t conn;
+        static cph_stt_stream_t live;
+        static cph_tts_ws_t tws;
+        memset(&hc, 0, sizeof(hc));
+        CHECK_EQ(cph_harness_init(&h2, &hc), CPH_ERR_ARG);
+        cph_tts_ws_cfg_defaults(&wc);
+        wc.api_key = "k";
+        wc.voice_id = "v";
+        CHECK_EQ(cph_tts_ws_cfg_validate(&wc), CPH_OK);
+        wc.magic = 0;
+        CHECK_EQ(cph_tts_ws_cfg_validate(&wc), CPH_ERR_ARG);
+        CHECK_EQ(cph_tts_ws_open(&tws, &wc, fs_stream(&g_tws_srv), test_rng(&g_rng2), clock_iface()), CPH_WS_BAD_ARG);
+        memset(&lc, 0, sizeof(lc));
+        CHECK_EQ(cph_stt_stream_cfg_validate(&lc), CPH_ERR_ARG);
+        CHECK_EQ(cph_stt_stream_open(&live, &lc, fs_stream(&g_ws_srv), test_rng(&g_rng), clock_iface()), CPH_WS_BAD_ARG);
+        memset(&tc, 0, sizeof(tc));
+        CHECK_EQ(cph_tts_init(&g_tts, &cph_tts_elevenlabs, &tc, cph_http1_transport(&g_tts_c), clock_iface(), 20000),
+                 CPH_ERR_ARG);
+        memset(&sc, 0, sizeof(sc));
+        CHECK_EQ(cph_stt_init(&g_stt, &cph_stt_deepgram, &sc, cph_http1_transport(&g_stt_c), clock_iface(), 7000),
+                 CPH_ERR_ARG);
+        memset(&c1, 0, sizeof(c1));
+        CHECK_EQ(cph_http1_init(&conn, &c1, fh_stream(&g_llm_srv), clock_iface()), CPH_ERR_ARG);
+        {
+            cph_provider_t pr;
+            memset(&pr, 0, sizeof(pr));
+            pr.adapter = &cph_adapter_anthropic;
+            CHECK_EQ(cph_provider_validate(&pr), CPH_ERR_ARG);
+        }
+    }
+}
+
+/* #2: ONE cap for the turn, honoured by every stage: a silent HTTP TTS, a trickling LLM, a trickling TTS,
+ * a cap shorter than the LLM. No path exceeds cap + one slice (100 ms here). */
+static cph_status_t capped_turn(uint32_t cap, bool ws)
+{
+    cph_dialog_t d = dialog();
+    cph_mem_audio_t mem;
+    cph_audio_source_t src = cph_mem_audio_source(&mem, g_pcm, sizeof(g_pcm));
+    cph_audio_sink_t sk;
+    if (ws) {
+        d.tts_ws_cfg = &g_tws_cfg;
+        d.tts_ws_stream = fs_stream(&g_tws_srv);
+        d.tts_ws = &g_tws;
+        d.rng = test_rng(&g_rng2);
+    }
+    d.turn_deadline_ms = cap;
+    cph_audio_sink_init(&sk, sink_w, NULL);
+    g_sink_bytes = 0;
+    return cph_dialog_turn_stream(&d, &src, 0, &g_ctx, &sk, &g_turn);
+}
+
+static void test_r3_cap_all_paths(void)
+{
+    size_t i;
+    int over;
+    /* silent HTTP TTS (the request is sent, no byte ever comes back) */
+    setup(k_doc3, false, 200);
+    for (i = 0; i < 16; i++) {
+        g_tts_script[i].no_answer = true;
+    }
+    REQUIRE(capped_turn(3000, false) == CPH_OK);
+    over = (int)(g_now - g_turn.cap_at);
+    printf("    silent http tts, cap 3 s: over cap %d ms, canned %d\n", over, (int)g_turn.canned);
+    CHECK(over <= 100);
+    CHECK(g_turn.canned == CPH_CANNED_TOO_SLOW || g_turn.canned == CPH_CANNED_NO_VOICE); /* nothing voiced */
+    CHECK_EQ(g_sink_bytes, 0);
+    check_clean("silent http tts");
+    /* trickling LLM: 300 bytes per 1.5 s - the provider stall limit is not reached, the cap is */
+    setup(k_doc3, false, 200);
+    g_llm_srv.read_advance_ms = 1500;
+    REQUIRE(capped_turn(3000, false) == CPH_OK);
+    over = (int)(g_now - g_turn.cap_at);
+    printf("    trickling llm, cap 3 s: over cap %d ms, llm %s, source %d\n", over,
+           cph_outcome_name(g_turn.llm.attempts[0].outcome), (int)g_turn.llm.source);
+    CHECK(over <= 100);
+    CHECK_EQ(g_h.breakers[0].consecutive_failures, 0); /* our cap is not the provider's failure */
+    check_clean("trickling llm");
+    /* trickling HTTP TTS: 3200 bytes over 8 s per sentence */
+    setup(k_doc3, false, 8000);
+    REQUIRE(capped_turn(6000, false) == CPH_OK);
+    over = (int)(g_now - g_turn.cap_at);
+    printf("    trickling http tts, cap 6 s: over cap %d ms, partial %d, skipped %u\n", over, g_turn.tts.partial,
+           (unsigned)g_turn.tts_skipped);
+    CHECK(over <= 100);
+    CHECK(g_turn.tts.partial || g_turn.tts_skipped > 0);
+    check_clean("trickling http tts");
+    /* trickling TTS socket: every chunk takes 700 ms */
+    setup(k_doc3, false, 200);
+    setup_tws(0);
+    g_tws_srv.read_advance_ms = 700;
+    g_tws_srv.read_chunk = 64;
+    REQUIRE(capped_turn(5000, true) == CPH_OK);
+    over = (int)(g_now - g_turn.cap_at);
+    printf("    trickling ws tts, cap 5 s: over cap %d ms, partial %d\n", over, g_turn.tts.partial);
+    CHECK(over <= 100);
+    check_clean("trickling ws tts");
+    /* a cap that ends inside the LLM stream (200 ms per read) */
+    setup(k_doc3, false, 200);
+    g_llm_srv.read_advance_ms = 200;
+    REQUIRE(capped_turn(1500, false) == CPH_OK);
+    over = (int)(g_now - g_turn.cap_at);
+    CHECK(g_turn.llm_called);
+    printf("    cap 1.5 s inside the llm stream: over cap %d ms, source %d, canned %d\n", over, (int)g_turn.llm.source,
+           (int)g_turn.canned);
+    CHECK(over <= 100);
+    check_clean("cap inside llm");
+}
+
 int main(void)
 {
     heap_meter_install();
@@ -688,6 +1178,13 @@ int main(void)
     RUN(test_null_context_fails_closed);
     RUN(test_ws_tts_turn);
     RUN(test_ws_preopen_then_canned);
+    RUN(test_r3_early_exits_release);
+    RUN(test_r3_silent_tts_socket);
+    RUN(test_r3_flood_slow_sink);
+    RUN(test_r3_history_voiced);
+    RUN(test_r3_limits_consistent);
+    RUN(test_r3_init_guards);
+    RUN(test_r3_cap_all_paths);
     free(g_ws);
     CHECK_EQ(heap_meter_live_blocks(), 0);
     return test_summary("test_integration");

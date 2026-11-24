@@ -7,6 +7,7 @@
 void cph_tts_ws_cfg_defaults(cph_tts_ws_cfg_t *c)
 {
     memset(c, 0, sizeof(*c));
+    c->magic = CPH_CFG_MAGIC;
     c->host = "api.elevenlabs.io";
     c->port = 443;
     c->tls = true;
@@ -25,6 +26,7 @@ void cph_tts_ws_cfg_defaults(cph_tts_ws_cfg_t *c)
     c->connect_timeout_ms = 3000;
     c->write_timeout_ms = 300;
     c->keepalive_ms = 15000;
+    c->first_audio_timeout_ms = 2500;
     c->max_message = CPH_TTS_WS_MAX_MESSAGE;
 }
 
@@ -94,7 +96,7 @@ static bool vs_ok(float v, float lo, float hi)
 cph_status_t cph_tts_ws_cfg_validate(const cph_tts_ws_cfg_t *c)
 {
     size_t i, fb;
-    if (c == NULL) {
+    if (c == NULL || c->magic != CPH_CFG_MAGIC) {
         return CPH_ERR_ARG;
     }
     fb = cph_pcm_frame_bytes(c->format);
@@ -103,6 +105,7 @@ cph_status_t cph_tts_ws_cfg_validate(const cph_tts_ws_cfg_t *c)
         !token_ok(c->language_code, 16, true) || !token_ok(c->output_format, 32, false) || fb == 0 || fb > 8u ||
         c->inactivity_timeout_s > 180 || !query_ok(c->extra_query) || c->connect_timeout_ms < 100 ||
         c->connect_timeout_ms > 60000 || c->write_timeout_ms < 10 || c->write_timeout_ms > 10000 ||
+        c->first_audio_timeout_ms > 60000 ||
         c->keepalive_ms < 1000 || c->keepalive_ms > 170000 || c->max_message < 4096u ||
         c->max_message > 16u * 1024u * 1024u || !vs_ok(c->stability, 0.0f, 1.0f) ||
         !vs_ok(c->similarity_boost, 0.0f, 1.0f) || !vs_ok(c->style, 0.0f, 1.0f) || !vs_ok(c->speed, 0.7f, 1.2f)) {
@@ -452,8 +455,13 @@ void cph_tws_scan_feed(cph_tws_scan_t *s, const uint8_t *d, size_t len)
 
 bool cph_tws_scan_finish(cph_tws_scan_t *s)
 {
-    out_flush(s);
-    return s->state == CPH_TWS_SC_DONE && !s->b64_bad && s->quad_len == 0;
+    bool ok = s->state == CPH_TWS_SC_DONE && !s->b64_bad && s->quad_len == 0 && !s->has_error;
+    if (ok) {
+        out_flush(s);
+    } else {
+        s->out_len = 0; /* an invalid / error message: its undelivered decoded tail is discarded */
+    }
+    return ok || (s->has_error && s->state == CPH_TWS_SC_DONE);
 }
 
 /* ---- session ---- */
@@ -463,53 +471,69 @@ static uint32_t now_ms(const cph_tts_ws_t *s)
     return s->clock.now_ms(s->clock.ctx);
 }
 
-/* decoded audio -> whole frames to the sink (carry across pieces and messages) */
+/* Pending PCM -> sink, whole frames, honouring space(); deadline in the past = what fits now.
+ * Returns false when the sink refused (audio dropped). */
+static bool flush_pending(cph_tts_ws_t *s, uint32_t deadline)
+{
+    size_t whole = s->pend_len - s->pend_len % s->frame, done = 0;
+    cph_sink_result_t r;
+    if (s->sink == NULL || whole == 0) {
+        return true;
+    }
+    r = cph_sink_put(s->sink, s->pend, whole, s->frame, s->clock, deadline, &done);
+    if (done > 0) {
+        if (s->first_audio_at == 0) {
+            s->first_audio_at = now_ms(s);
+            if (s->first_audio_at == 0) {
+                s->first_audio_at = 1;
+            }
+        }
+        s->audio_bytes += done;
+        memmove(s->pend, s->pend + done, s->pend_len - done);
+        s->pend_len -= done;
+    }
+    if (r == CPH_SINK_REFUSED) {
+        s->sink_refused = true;
+        s->pend_len = 0;
+        return false;
+    }
+    return true;
+}
+
+/* decoded audio -> pending buffer -> sink (back-pressure: while audio is pending the socket is not read) */
 static void deliver(void *user, const uint8_t *pcm, size_t len)
 {
     cph_tts_ws_t *s = (cph_tts_ws_t *)user;
-    size_t i = 0;
     if (s->sink == NULL || s->sink_refused) {
         return;
     }
-    if (s->carry_len > 0) {
-        while (s->carry_len < s->frame && s->carry_len < sizeof(s->carry) && i < len) {
-            s->carry[s->carry_len++] = pcm[i++];
-        }
-        if (s->carry_len < s->frame) {
-            return;
-        }
-        if (!s->sink->write(s->sink->user, s->carry, s->frame)) {
-            s->sink_refused = true;
-            return;
-        }
-        if (s->first_audio_at == 0) {
-            s->first_audio_at = now_ms(s);
-        }
-        s->audio_bytes += s->frame;
-        s->carry_len = 0;
+    if (s->pend_len + len > sizeof(s->pend)) {
+        /* cannot happen: the gate allows a socket read only with an empty buffer, and one read
+         * (<= 2048 bytes of base64) decodes to <= 1536 bytes; counted, never silent */
+        s->overflow_dropped += len;
+        s->sink_refused = true;
+        return;
     }
-    {
-        size_t whole = (len - i) - (len - i) % s->frame;
-        if (whole > 0) {
-            if (!s->sink->write(s->sink->user, pcm + i, whole)) {
-                s->sink_refused = true;
-                return;
-            }
-            if (s->first_audio_at == 0) {
-                s->first_audio_at = now_ms(s);
-            }
-            s->audio_bytes += whole;
-            i += whole;
-        }
+    memcpy(s->pend + s->pend_len, pcm, len);
+    s->pend_len += len;
+    (void)flush_pending(s, now_ms(s));
+}
+
+static bool read_gate(void *user)
+{
+    cph_tts_ws_t *s = (cph_tts_ws_t *)user;
+    if (s->pend_len >= s->frame) {
+        (void)flush_pending(s, now_ms(s));
     }
-    while (i < len && s->carry_len < sizeof(s->carry)) { /* < frame <= 8 bytes by validation */
-        s->carry[s->carry_len++] = pcm[i++];
-    }
+    return s->pend_len < s->frame || s->sink == NULL || s->sink_refused;
 }
 
 static void on_ws_data(void *user, const uint8_t *d, size_t n)
 {
     cph_tts_ws_t *s = (cph_tts_ws_t *)user;
+    if (s->ws.parser.msg_opcode != CPH_WS_OP_TEXT) {
+        return; /* binary frames are not part of this protocol: ignored, never decoded or played */
+    }
     cph_tws_scan_feed(&s->scan, d, n);
 }
 
@@ -557,6 +581,7 @@ cph_ws_err_t cph_tts_ws_open(cph_tts_ws_t *s, const cph_tts_ws_cfg_t *cfg, cph_s
         return e;
     }
     cph_ws_set_stream_sink(&s->ws, on_ws_data, s, cfg->max_message);
+    cph_ws_set_read_gate(&s->ws, read_gate, s);
     cph_tws_scan_init(&s->scan, deliver, s);
     il = cph_tts_ws_build_init(cfg, s->tx, sizeof(s->tx));
     s->open = true;
@@ -631,8 +656,9 @@ static cph_ws_err_t end_message(cph_tts_ws_t *s, const cph_ws_message_t *m)
     bool ok;
     s->messages++;
     if (m->type != CPH_WS_OP_TEXT) {
+        s->binary_ignored++;
         cph_tws_scan_init(&s->scan, deliver, s);
-        return CPH_WS_OK; /* binary frames are not part of this protocol: ignored */
+        return CPH_WS_OK; /* binary frames are not part of this protocol: ignored (counted) */
     }
     ok = cph_tws_scan_finish(&s->scan);
     if (s->scan.has_error) {
@@ -642,6 +668,9 @@ static cph_ws_err_t end_message(cph_tts_ws_t *s, const cph_ws_message_t *m)
     if (s->scan.is_final) {
         s->final_seen = true;
     }
+    if (ok && s->scan.audio_bytes > 0) {
+        s->audio_messages++;
+    }
     cph_tws_scan_init(&s->scan, deliver, s);
     if (!ok) {
         s->server_error = true;
@@ -650,6 +679,7 @@ static cph_ws_err_t end_message(cph_tts_ws_t *s, const cph_ws_message_t *m)
         }
     }
     if (s->server_error) {
+        s->sink = NULL; /* nothing that arrives during the close drain reaches the speaker */
         (void)cph_ws_close(&s->ws, 1000, 300);
         s->open = false;
         s->last_err = CPH_WS_PROTOCOL;
@@ -683,9 +713,39 @@ cph_ws_err_t cph_tts_ws_poll(cph_tts_ws_t *s, const cph_audio_sink_t *sink, uint
     deadline = now_ms(s) + timeout_ms;
     for (;;) {
         int32_t left = (int32_t)(deadline - now_ms(s));
-        e = cph_ws_recv(&s->ws, &m, left > 0 ? (uint32_t)left : 0u);
-        if (e == CPH_WS_TIMEOUT) {
-            return any ? CPH_WS_OK : CPH_WS_TIMEOUT;
+        if (s->cfg.first_audio_timeout_ms != 0 && s->first_text_at != 0 && s->first_audio_at == 0 &&
+            now_ms(s) - s->first_text_at >= s->cfg.first_audio_timeout_ms) {
+            /* review 3 #2: a socket that takes text but sends no audio is a failure, early */
+            s->sink = NULL;
+            cph_ws_abort(&s->ws);
+            s->open = false;
+            memcpy(s->error, "no audio in time", 17);
+            s->no_audio_in_time = true;
+            s->last_err = CPH_WS_IO;
+            return CPH_WS_IO;
+        }
+        if (s->pend_len >= s->frame && s->sink != NULL && !s->sink_refused) {
+            /* the sink is full: wait for space (bounded by this call), the socket stays unread */
+            (void)flush_pending(s, left > 0 ? deadline : now_ms(s));
+            if (s->pend_len >= s->frame) {
+                return any ? CPH_WS_OK : CPH_WS_TIMEOUT;
+            }
+        }
+        {
+            uint32_t lim = left > 0 ? (uint32_t)left : 0u;
+            bool fa_armed = s->cfg.first_audio_timeout_ms != 0 && s->first_text_at != 0 && s->first_audio_at == 0;
+            if (fa_armed) {
+                /* never wait past the first-audio limit: it is checked at the top of the loop */
+                uint32_t fa_left = s->cfg.first_audio_timeout_ms - (now_ms(s) - s->first_text_at);
+                lim = fa_left < lim ? fa_left : lim;
+            }
+            e = cph_ws_recv(&s->ws, &m, lim);
+            if (e == CPH_WS_TIMEOUT) {
+                if ((left > 0 && s->pend_len >= s->frame) || (fa_armed && lim < (uint32_t)(left > 0 ? left : 0))) {
+                    continue; /* gated: wait for the sink above / re-check the first-audio limit */
+                }
+                return any ? CPH_WS_OK : CPH_WS_TIMEOUT;
+            }
         }
         if (e != CPH_WS_OK) {
             s->open = false;
@@ -733,14 +793,28 @@ cph_ws_err_t cph_tts_ws_finish(cph_tts_ws_t *s, const cph_audio_sink_t *sink, ui
             return CPH_WS_TIMEOUT;
         }
         e = cph_tts_ws_poll(s, sink, (uint32_t)left);
+        if (e == CPH_WS_TIMEOUT && s->pend_len >= s->frame && s->sink != NULL && s->sink->wait == NULL) {
+            /* a full sink that cannot be waited for: the rest of the audio is dropped (partial) */
+            s->sink_refused = true;
+            s->pend_len = 0;
+        }
         if (e != CPH_WS_OK && e != CPH_WS_TIMEOUT) {
-            /* the server may simply close after the last audio (code 1000): fine if it did */
-            return e == CPH_WS_CLOSED && s->ws.close_code == 1000 ? CPH_WS_OK : e;
+            /* review 3 #9: completion is isFinal (AsyncAPI FinalOutput: "Indicates if the generation is
+             * complete"). A close - even 1000 - without it is an incomplete reply (the caller marks the
+             * speech partial); the SDK's generator ends quietly on 1000, we do not guess. */
+            s->sink = NULL;
+            return e;
         }
     }
-    if (s->carry_len > 0) {
-        s->dropped_tail = true; /* half a frame at the very end is dropped */
-        s->carry_len = 0;
+    if (s->pend_len >= s->frame) {
+        (void)flush_pending(s, deadline);
+        if (s->pend_len >= s->frame) {
+            s->sink_refused = true; /* the sink did not take the end in time: dropped */
+        }
+    }
+    if (s->pend_len > 0) {
+        s->dropped_tail = s->pend_len % s->frame != 0; /* half a frame at the very end is dropped */
+        s->pend_len = 0;
     }
     (void)cph_ws_close(&s->ws, 1000, 500);
     s->open = false;

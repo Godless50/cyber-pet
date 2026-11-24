@@ -4,8 +4,15 @@
  * cph_jscan - streaming JSON scanner that tracks the top-level object keys and string state (escapes,
  *   \uXXXX incl. surrogate pairs, strings in other fields that contain the text "speech_ru", nested
  *   objects / arrays) and emits the DECODED bytes of the first top-level "speech_ru" string value as
- *   they arrive. Field order is not assumed. Bytes before the first '{' (markdown fences) are skipped.
- *   It never builds a DOM and allocates nothing.
+ *   they arrive. Field order is not assumed. It never builds a DOM and allocates nothing.
+ *   Candidate rule (review 3 #10) - the same as the batch extraction cph_json_parse_object_in_text:
+ *   only values that start at a top-level position of the text count; prose is skipped; a top-level
+ *   array is skipped with its whole span (balanced brackets, strings respected); an object that closes
+ *   without a speech_ru key, is malformed before speech_ru was seen, or exceeds CPH_JSON_MAX_DEPTH /
+ *   CPH_JSON_MAX_VALUES is skipped with its span and the scan continues; at most 8 objects are
+ *   considered; an unbalanced span ends the scan. Once speech bytes were emitted the candidate is
+ *   committed (a later defect of that object is caught by the final validator: the harness then treats
+ *   the answer as partial).
  *
  * cph_segmenter - cuts the emitted speech into sentences for TTS: at . ! ? U+2026 and newline when the
  *   terminator run is followed by whitespace (so "3.5" and "т.е." are not cuts), closing quotes /
@@ -42,7 +49,8 @@ typedef enum {
     CPH_JS_NESTED,     /* inside a nested object / array (depth > 1) or a scalar */
     CPH_JS_AFTER_VALUE,/* expecting ',' or '}' */
     CPH_JS_DONE,       /* top-level object closed */
-    CPH_JS_ERROR
+    CPH_JS_ERROR,
+    CPH_JS_SKIP        /* skipping the span of a top-level array / rejected object */
 } cph_jscan_state_t;
 
 typedef struct {
@@ -64,6 +72,11 @@ typedef struct {
     cph_bytes_cb emit;
     void *user;
     size_t emitted_bytes;
+    /* span of the current top-level value, tracked exactly like the batch extraction */
+    unsigned span_depth;
+    unsigned span_values;
+    bool span_in_str, span_esc, span_complex, span_is_object;
+    uint8_t candidates;    /* top-level objects started */
 } cph_jscan_t;
 
 void cph_jscan_init(cph_jscan_t *s, cph_bytes_cb emit, void *user);

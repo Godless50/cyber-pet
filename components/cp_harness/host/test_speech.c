@@ -76,8 +76,7 @@ static bool sink_write(void *user, const uint8_t *pcm, size_t len)
 static cph_audio_sink_t sink(void)
 {
     cph_audio_sink_t s;
-    s.write = sink_write;
-    s.user = NULL;
+    cph_audio_sink_init(&s, sink_write, NULL);
     g_sink_len = 0;
     g_sink_calls = 0;
     g_sink_odd_writes = 0;
@@ -542,7 +541,7 @@ static void harness_setup(void)
 static cph_dialog_t dialog(void)
 {
     cph_dialog_t d;
-    memset(&d, 0, sizeof(d));
+    cph_dialog_init(&d);
     d.stt = &g_stt;
     d.llm = &g_h;
     d.tts = &g_tts;
@@ -753,7 +752,7 @@ static cph_dialog_t live_dialog(void)
 static cph_live_audio_t live_audio(live_src_t *ls)
 {
     cph_live_audio_t a;
-    memset(&a, 0, sizeof(a));
+    cph_live_audio_init(&a);
     memset(ls, 0, sizeof(*ls));
     ls->len = sizeof(g_pcm);
     ls->step = 3200;
@@ -1044,8 +1043,7 @@ static void test_tts_frame_carry_bound(void)
         fake_init(&g_net, s, 1);
         g_net.extras = x;
         REQUIRE(cph_tts_init(&t, &cph_tts_elevenlabs, &tc, fake_transport(&g_net), fake_clock(&g_net), 20000) == CPH_OK);
-        sk.write = frame4_write;
-        sk.user = NULL;
+        cph_audio_sink_init(&sk, frame4_write, NULL);
         g_sink_len = 0;
         g_frame_bad = 0;
         REQUIRE(cph_tts_speak(&t, "Привет!", strlen("Привет!"), &sk, &r) == CPH_OK);
@@ -1088,12 +1086,11 @@ static void test_live_feed_busy(void)
     REQUIRE(cph_stt_stream_open(&g_live, &c, fs_stream(&g_srv), test_rng(&g_rng), fake_clock(&g_net)) == CPH_WS_OK);
     g_srv.write_block = true;
     t0 = g_net.now;
-    CHECK_EQ(cph_stt_stream_feed(&g_live, g_pcm, 3200), CPH_WS_TIMEOUT);
+    /* review 3 #8: no retryable "busy" any more - the session is closed, the dialogue reconnects / goes REST */
+    CHECK_EQ(cph_stt_stream_feed(&g_live, g_pcm, 3200), CPH_WS_IO);
     CHECK(g_net.now - t0 <= c.write_timeout_ms + 200u);
-    CHECK(g_live.open);
-    g_srv.write_block = false;
-    CHECK_EQ(cph_stt_stream_feed(&g_live, g_pcm, 3200), CPH_WS_OK);
-    CHECK_EQ(g_srv.audio_bytes, 3200);
+    CHECK(!g_live.open);
+    CHECK(cph_stt_stream_feed(&g_live, g_pcm, 3200) != CPH_WS_OK);
     cph_stt_stream_abort(&g_live);
 }
 
@@ -1230,7 +1227,7 @@ static void test_live_audio_during_connect(void)
     g_srv.events = ev;
     g_srv.nevents = 1;
     d = live_dialog();
-    memset(&a, 0, sizeof(a));
+    cph_live_audio_init(&a);
     rs.t0 = g_net.now; /* the user starts speaking as the turn starts */
     rs.pos = 0;
     a.read = rec_read;

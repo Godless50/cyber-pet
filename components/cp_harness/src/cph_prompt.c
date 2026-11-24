@@ -315,6 +315,16 @@ bool cph_history_push(cph_history_t *h, const char *user, size_t user_len, const
     return true;
 }
 
+bool cph_history_pop_last(cph_history_t *h)
+{
+    if (h == NULL || h->count == 0) {
+        return false;
+    }
+    h->count--;
+    h->used = h->pairs[h->count].user_off; /* pairs are stored in order: the last one ends the storage */
+    return true;
+}
+
 size_t cph_history_count(const cph_history_t *h)
 {
     return h != NULL ? h->count : 0;

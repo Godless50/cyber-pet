@@ -16,6 +16,10 @@ extern "C" {
 #define CPH_MAX_HEADERS 16u       /* headers of one HTTP request (built-in + extra) */
 #define CPH_MAX_EXTRA_HEADERS 8u  /* static extra headers per provider */
 #define CPH_MAX_ATTEMPTS 16u      /* attempts (incl. skipped providers) per ask; also a hard cap */
+/* Guard of the configuration structs (review 3 #13): set by their *_defaults() function, which is
+ * mandatory; every init / open / validate entry point rejects a config without it (CPH_ERR_ARG /
+ * CPH_WS_BAD_ARG), so a struct filled field by field on the stack never reaches the code half-set. */
+#define CPH_CFG_MAGIC 0x43464733u
 
 typedef enum {
     CPH_OK = 0,

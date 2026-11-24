@@ -27,6 +27,7 @@ const char *cph_canned_name(cph_canned_phrase_t p)
 void cph_harness_config_defaults(cph_harness_config_t *cfg)
 {
     memset(cfg, 0, sizeof(*cfg));
+    cfg->magic = CPH_CFG_MAGIC;
     cfg->total_deadline_ms = 8000;
     cfg->min_attempt_ms = 700;
     cfg->breaker_threshold = 3;
@@ -76,11 +77,71 @@ static uint32_t now_ms(const cph_harness_t *h)
     return h->cfg.clock.now_ms(h->cfg.clock.ctx);
 }
 
+/* min(remaining, time left until the caller's absolute cap) */
+static uint32_t cap_remaining(const cph_harness_t *h, uint32_t remaining)
+{
+    int32_t a;
+    if (h->call_deadline_at == 0) {
+        return remaining;
+    }
+    a = (int32_t)(h->call_deadline_at - now_ms(h));
+    if (a <= 0) {
+        return 0;
+    }
+    return (uint32_t)a < remaining ? (uint32_t)a : remaining;
+}
+
+void cph_stream_callbacks_init(cph_stream_callbacks_t *cb)
+{
+    memset(cb, 0, sizeof(*cb));
+    cb->magic = CPH_STREAM_CB_MAGIC;
+    cb->segmenter = cph_segmenter_defaults();
+}
+
+void cph_harness_set_deadline(cph_harness_t *h, uint32_t at)
+{
+    if (h != NULL) {
+        h->call_deadline_at = at;
+    }
+}
+
+bool cph_harness_history_replace_last(cph_harness_t *h, const char *spoken, size_t len)
+{
+    const char *u, *as;
+    size_t ul, al, jl;
+    char *user;
+    cph_reply_t *r;
+    static const char mark[] = ",\"interrupted\":true}";
+    if (h == NULL || !h->initialised || spoken == NULL ||
+        !cph_history_get(&h->history, cph_history_count(&h->history) - 1u, &u, &ul, &as, &al) ||
+        ul > CPH_USER_TEXT_MAX_BYTES || ul >= h->cfg.request_buf_bytes || len > CPH_SPEECH_MAX_BYTES) {
+        return false;
+    }
+    /* the user text is copied out of the history (the pop below releases its storage) into the idle
+     * request buffer; the reply scratch lives in the harness, not on the stack */
+    user = h->req_body;
+    memcpy(user, u, ul);
+    user[ul] = '\0';
+    r = &h->hist_reply;
+    cph_reply_reset(r);
+    memcpy(r->speech, spoken, len);
+    r->speech[len] = '\0';
+    r->speech_len = (uint16_t)len;
+    jl = cph_reply_to_json(r, h->text, text_buf_bytes(&h->cfg));
+    if (jl < 2 || h->text[jl - 1] != '}' || jl - 1 + sizeof(mark) > text_buf_bytes(&h->cfg)) {
+        return false;
+    }
+    memcpy(h->text + jl - 1, mark, sizeof(mark));
+    jl = jl - 1 + sizeof(mark) - 1;
+    (void)cph_history_pop_last(&h->history);
+    return cph_history_push(&h->history, user, ul, h->text, jl);
+}
+
 cph_status_t cph_harness_init(cph_harness_t *h, const cph_harness_config_t *cfg)
 {
     size_t i, need;
     char *w;
-    if (h == NULL || cfg == NULL) {
+    if (h == NULL || cfg == NULL || cfg->magic != CPH_CFG_MAGIC) {
         return CPH_ERR_ARG;
     }
     memset(h, 0, sizeof(*h));
@@ -424,14 +485,15 @@ static cph_outcome_t run_attempt(cph_harness_t *h, size_t i, uint32_t timeout_ms
         }
         return CPH_OUT_BUILD_ERROR;
     }
-    memset(&rq, 0, sizeof(rq));
+    cph_http_request_init(&rq);
     rq.url = h->req.url;
     rq.headers = h->req.headers;
     rq.header_count = h->req.header_count;
     rq.body = h->req.body;
     rq.body_len = h->req.body_len;
     rq.timeout_ms = timeout_ms;
-    memset(&rs, 0, sizeof(rs));
+    rq.abs_deadline_at = h->call_deadline_at; /* the caller's absolute cap, callback time included */
+    cph_http_response_init(&rs, NULL, 0);
     rs.body = h->resp_body;
     rs.body_cap = h->cfg.response_buf_bytes;
     h->resp_body[0] = '\0';
@@ -520,6 +582,7 @@ cph_status_t cph_harness_ask(cph_harness_t *h, const cph_context_t *ctx, const c
         for (n = 0; n < attempts_here; n++) {
             uint32_t elapsed = now_ms(h) - start;
             uint32_t remaining = elapsed < deadline_ms ? deadline_ms - elapsed : 0;
+            remaining = cap_remaining(h, remaining);
             uint32_t timeout, retry_after;
             cph_attempt_t *a;
             cph_outcome_t o;
@@ -533,7 +596,12 @@ cph_status_t cph_harness_ask(cph_harness_t *h, const cph_context_t *ctx, const c
             timeout = h->providers[i].cfg.timeout_ms < remaining ? h->providers[i].cfg.timeout_ms : remaining;
             a = new_attempt(out, i, CPH_OUT_PROTOCOL);
             o = run_attempt(h, i, timeout, out, a, &retry_after);
-            breaker_record(h, i, o, retry_after, now_ms(h));
+            if (!(o == CPH_OUT_TIMEOUT && h->call_deadline_at != 0 &&
+                  (int32_t)(now_ms(h) - h->call_deadline_at) >= 0)) {
+                /* a timeout caused by the CALLER's cap (e.g. slow playback in the turn) is not the
+                 * provider's failure */
+                breaker_record(h, i, o, retry_after, now_ms(h));
+            }
             if (o == CPH_OUT_OK) {
                 size_t jl;
                 out->source = CPH_SRC_LLM;
@@ -722,15 +790,16 @@ static cph_outcome_t run_stream_attempt(cph_harness_t *h, cph_stream_state_t *st
         a->latency_ms = now_ms(h) - st->t0;
         return CPH_OUT_BUILD_ERROR;
     }
-    memset(&rq, 0, sizeof(rq));
+    cph_http_request_init(&rq);
     rq.url = h->req.url;
     rq.headers = h->req.headers;
     rq.header_count = h->req.header_count;
     rq.body = h->req.body;
     rq.body_len = h->req.body_len;
     rq.timeout_ms = timeout_ms;
+    rq.abs_deadline_at = h->call_deadline_at; /* the caller's absolute cap, callback time included */
     rq.stall_timeout_ms = p->cfg.stall_timeout_ms;
-    memset(&rs, 0, sizeof(rs));
+    cph_http_response_init(&rs, NULL, 0);
     rs.body = h->resp_body;
     rs.body_cap = h->cfg.response_buf_bytes;
     rs.on_chunk = stream_chunk;
@@ -838,8 +907,8 @@ cph_status_t cph_harness_ask_stream(cph_harness_t *h, cph_stream_state_t *st, co
     uint32_t start, deadline_ms;
     size_t i;
     cph_status_t s;
-    if (h == NULL || !h->initialised || out == NULL || st == NULL) {
-        return CPH_ERR_ARG;
+    if (h == NULL || !h->initialised || out == NULL || st == NULL || (cb != NULL && cb->magic != CPH_STREAM_CB_MAGIC)) {
+        return CPH_ERR_ARG; /* a callbacks struct without cph_stream_callbacks_init(): refused, never called */
     }
     memset(out, 0, sizeof(*out));
     cph_reply_reset(&out->reply);
@@ -864,6 +933,7 @@ cph_status_t cph_harness_ask_stream(cph_harness_t *h, cph_stream_state_t *st, co
         for (n = 0; n < attempts_here; n++) {
             uint32_t elapsed = now_ms(h) - start;
             uint32_t remaining = elapsed < deadline_ms ? deadline_ms - elapsed : 0;
+            remaining = cap_remaining(h, remaining);
             uint32_t timeout, retry_after;
             cph_attempt_t *a;
             cph_outcome_t o;
@@ -882,7 +952,12 @@ cph_status_t cph_harness_ask_stream(cph_harness_t *h, cph_stream_state_t *st, co
                 stream_reset(st, h, cb, out, a);
                 o = run_attempt(h, i, timeout, out, a, &retry_after);
             }
-            breaker_record(h, i, o, retry_after, now_ms(h));
+            if (!(o == CPH_OUT_TIMEOUT && h->call_deadline_at != 0 &&
+                  (int32_t)(now_ms(h) - h->call_deadline_at) >= 0)) {
+                /* a timeout caused by the CALLER's cap (e.g. slow playback in the turn) is not the
+                 * provider's failure */
+                breaker_record(h, i, o, retry_after, now_ms(h));
+            }
             if (o != CPH_OUT_OK && st->committed) {
                 finish_partial(h, st, i, start, out); /* spoken segments stand, nothing replaces them */
                 return CPH_OK;
