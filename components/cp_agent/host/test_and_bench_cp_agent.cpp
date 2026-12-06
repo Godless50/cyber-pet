@@ -3,6 +3,7 @@
 #include <cassert>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <unistd.h>
 #include <vector>
@@ -93,7 +94,8 @@ void test_msgpack_and_profile_store() {
     assert(ctx.memory_fact_count == 1u);
 
     // Atomic file save/load + CRC corruption detection + 30-day guest TTL purge.
-    char dir_tmpl[] = "/tmp/cp_agent_test_XXXXXX";
+    const char *tb = std::getenv("TMPDIR"); if (!tb || !tb[0]) tb = "/tmp";
+    char dir_tmpl[256]{}; std::snprintf(dir_tmpl, sizeof(dir_tmpl), "%s/cp_agent_test_XXXXXX", tb);
     char *dir = mkdtemp(dir_tmpl);
     assert(dir != nullptr);
 
