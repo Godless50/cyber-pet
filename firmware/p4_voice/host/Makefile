@@ -35,7 +35,7 @@ C_SRCS := \
 BUILD_DIR := build
 C_OBJS := $(patsubst %.c,$(BUILD_DIR)/%.o,$(notdir $(C_SRCS)))
 
-.PHONY: all test clean
+.PHONY: all test bench clean
 
 all: $(BUILD_DIR)/test_p4_voice_core
 
@@ -62,3 +62,12 @@ test: all
 
 clean:
 	rm -rf $(BUILD_DIR)
+
+$(BUILD_DIR)/bench_p4_voice.o: bench_p4_voice.cpp | $(BUILD_DIR)
+	$(CXX) -std=c++20 -O2 -Wall -Wextra -Werror -fno-exceptions -fno-rtti $(INCLUDES) -c $< -o $@
+
+$(BUILD_DIR)/bench_p4_voice: $(C_OBJS) $(BUILD_DIR)/bench_p4_voice.o
+	$(CXX) $^ -o $@ -fsanitize=address,undefined -lm
+
+bench: $(BUILD_DIR)/bench_p4_voice
+	./$(BUILD_DIR)/bench_p4_voice
