@@ -13,6 +13,7 @@ idf_component_register(
         cp_proto
         cp_harness
         cp_harness_esp
+        cp_agent
         nvs_flash
         esp_wifi
         esp_netif

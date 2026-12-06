@@ -10,6 +10,8 @@
 #include "cph_esp_stream.h"
 #include "cph_esp_transport.h"
 #include "cph_harness.h"
+#include "cp_autonomy.hpp"
+#include "cp_profile_store.hpp"
 
 namespace cp::voice {
 
@@ -36,6 +38,10 @@ struct DialogRunner::State {
     cph_stream_state_t stream_state{};
     cph_dialog_result_t turn{};
     cph_result_t text_res{};
+    cp::agent::FrustrationModel frustration{};
+    cp::agent::AutonomyFsm autonomy{};
+    cp::agent::PersonProfile active_profile{};
+    std::array<const char *, cp::agent::PersonProfile::kMaxFacts> fact_ptrs{};
     uint8_t keep[16000u * 2u * 15u]{};   // 15 s PCM16 in PSRAM for WS reconnect / REST fallback
 };
 
@@ -169,7 +175,11 @@ void DialogRunner::ask_text(std::string_view user_text) noexcept {
     int8_t hour = -1;
     int8_t minute = 0;
     wifi_->get_local_time(hour, minute);
-    const cph_context_t ctx = s3_->snapshot_context(hour, minute);
+    cph_context_t ctx = s3_->snapshot_context(hour, minute);
+    state_->frustration.update_battery(ctx.battery_pct, 0u);
+    if (state_->active_profile.name[0] != '\0') {
+        state_->active_profile.apply_to_context(ctx, state_->fact_ptrs);
+    }
 
     // Immediate local acknowledgement (ADR-020).
     s3_->send_mood(CPH_MOOD_CURIOUS, 0x3Fu, 0xD0u, 0xFFu);
