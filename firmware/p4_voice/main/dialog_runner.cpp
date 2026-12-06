@@ -32,6 +32,7 @@ struct DialogRunner::State {
     cph_tts_t tts{};
     cph_stt_stream_t live{};
     cph_stt_stream_cfg_t live_cfg{};
+    std::array<char, 128> stt_host_buf{};
     cph_stream_state_t stream_state{};
     cph_dialog_result_t turn{};
     cph_result_t text_res{};
@@ -116,8 +117,7 @@ esp_err_t DialogRunner::init(const VoiceSecrets &secrets, WifiManager &wifi, S3L
         sc.api_key = secrets.deepgram_api_key.c_str();
         st = cph_stt_init(&state_->stt, &cph_stt_deepgram, &sc, hc.transport, hc.clock, 7000u);
         if (st == CPH_OK) {
-            cph_stt_stream_cfg_defaults(&state_->live_cfg);
-            state_->live_cfg.api_key = secrets.deepgram_api_key.c_str();
+            configure_stt_live(secrets, state_->live_cfg, state_->stt_host_buf);
             has_stt_ = true;
         }
     }

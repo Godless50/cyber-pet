@@ -310,6 +310,15 @@ void test_speechify_tts_adapter() {
     assert(mock.saw_url && mock.saw_auth && mock.saw_body);
     assert(res.audio_bytes == 4u && res.dropped_tail);
     assert(spk_ring.available() == 4u);
+
+    // Local LAN STT URL parsing (http://192.168.1.100:8080 -> ws, port 8080, allow_insecure=true).
+    sec.stt_base_url.set("http://192.168.1.100:8080");
+    cph_stt_stream_cfg_t lcfg{};
+    std::array<char, 128> hbuf{};
+    cp::voice::configure_stt_live(sec, lcfg, hbuf);
+    assert(std::strcmp(lcfg.host, "192.168.1.100") == 0);
+    assert(lcfg.port == 8080u && !lcfg.tls && lcfg.allow_insecure);
+    assert(cph_stt_stream_cfg_validate(&lcfg) == CPH_OK);
 }
 
 } // namespace

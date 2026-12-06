@@ -169,4 +169,60 @@ inline void build_speechify_tts_cfg(const VoiceSecrets &s, cph_tts_cfg_t &out) n
     out.output_format = "pcm_16000";
 }
 
+
+/* Configures Deepgram-compatible live WebSocket STT from stt_base_url (supports LAN http://host:port). */
+inline void configure_stt_live(const VoiceSecrets &s, cph_stt_stream_cfg_t &out,
+                               std::array<char, 128> &host_buf) noexcept {
+    cph_stt_stream_cfg_defaults(&out);
+    out.api_key = s.deepgram_api_key.c_str();
+    if (s.stt_base_url.empty()) {
+        return;
+    }
+    std::string_view u = s.stt_base_url.view();
+    bool use_tls = true;
+    uint16_t default_port = 443u;
+    if (u.starts_with("http://")) {
+        use_tls = false;
+        default_port = 80u;
+        u.remove_prefix(7u);
+    } else if (u.starts_with("https://")) {
+        u.remove_prefix(8u);
+    }
+    const std::size_t slash = u.find('/');
+    if (slash != std::string_view::npos) {
+        u = u.substr(0u, slash);
+    }
+    uint16_t port = default_port;
+    const std::size_t colon = u.rfind(':');
+    if (colon != std::string_view::npos) {
+        uint32_t parsed = 0u;
+        bool ok = (colon + 1u < u.size());
+        for (std::size_t i = colon + 1u; i < u.size(); ++i) {
+            const char ch = u[i];
+            if (ch < '0' || ch > '9') {
+                ok = false;
+                break;
+            }
+            parsed = parsed * 10u + static_cast<uint32_t>(ch - '0');
+            if (parsed > 65535u) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok && parsed > 0u) {
+            port = static_cast<uint16_t>(parsed);
+            u = u.substr(0u, colon);
+        }
+    }
+    const std::size_t n = u.size() < host_buf.size() - 1u ? u.size() : host_buf.size() - 1u;
+    if (n > 0u) {
+        std::memcpy(host_buf.data(), u.data(), n);
+        host_buf[n] = '\0';
+        out.host = host_buf.data();
+        out.port = port;
+        out.tls = use_tls;
+        out.allow_insecure = !use_tls;
+    }
+}
+
 } // namespace cp::voice

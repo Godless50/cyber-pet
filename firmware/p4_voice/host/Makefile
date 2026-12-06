@@ -25,6 +25,8 @@ C_SRCS := \
 	$(REPO)/components/cp_harness/src/cph_speech_stream.c \
 	$(REPO)/components/cp_harness/src/cph_sse.c \
 	$(REPO)/components/cp_harness/src/cph_stt.c \
+	$(REPO)/components/cp_harness/src/cph_stt_stream.c \
+	$(REPO)/components/cp_harness/src/cph_ws.c \
 	$(REPO)/components/cp_harness/src/cph_tts.c \
 	$(REPO)/components/cp_harness/src/cph_utf8.c \
 	$(REPO)/components/cp_harness/src/cph_util.c \
