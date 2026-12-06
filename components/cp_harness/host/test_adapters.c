@@ -78,6 +78,7 @@ static cJSON *build(const cph_provider_t *p, const char *user, cph_request_t *re
     parts.dynamic_prompt = g_dynamic;
     parts.history = &g_hist;
     parts.user_text = user;
+    parts.people_block = NULL;
     init_req(req);
     st = p->adapter->build_request(&p->cfg, &parts, schema, req);
     cJSON_Delete(schema);
