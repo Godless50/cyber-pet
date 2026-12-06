@@ -1,0 +1,39 @@
+menu "CyberPet P4 Vision (Stage 4)"
+
+    config CP_DISP_MOSI_GPIO
+        int "ST7789 SPI MOSI GPIO"
+        default 32
+
+    config CP_DISP_SCLK_GPIO
+        int "ST7789 SPI SCLK GPIO"
+        default 33
+
+    config CP_DISP_CS_GPIO
+        int "ST7789 SPI CS GPIO"
+        default 45
+
+    config CP_DISP_DC_GPIO
+        int "ST7789 DC GPIO"
+        default 46
+
+    config CP_DISP_RST_GPIO
+        int "ST7789 RST GPIO"
+        default 47
+
+    config CP_DISP_BL_GPIO
+        int "ST7789 Backlight GPIO (-1 if tied to 3V3)"
+        default 20
+
+    config CP_SERVO_CAM_GPIO
+        int "Camera Pan Servo SG90 PWM GPIO"
+        default 5
+
+    config CP_VOICE_UART_TX_GPIO
+        int "UART1 TX to P4 #2 Voice GPIO"
+        default 3
+
+    config CP_VOICE_UART_RX_GPIO
+        int "UART1 RX from P4 #2 Voice GPIO"
+        default 4
+
+endmenu

@@ -1,0 +1,7 @@
+fastapi>=0.115.0
+uvicorn[standard]>=0.32.0
+numpy>=1.26.0
+sherpa-onnx>=1.10.0
+# Optional (for PyTorch GigaAM-v4 directly instead of sherpa-onnx ONNX):
+# gigaam
+# torch

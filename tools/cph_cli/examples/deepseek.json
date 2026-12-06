@@ -1,0 +1,27 @@
+{
+  "_comment": "DeepSeek through the OpenAI-compatible adapter. Everything DeepSeek-specific here is [НЕ ПРОВЕРЕНО] (api-docs.deepseek.com was not reachable during development): the model id, whether response_format json_object is honoured, the name of the max-tokens field and how to switch thinking off. Change them here, not in code.",
+  "total_deadline_ms": 8000,
+  "providers": [
+    {
+      "name": "deepseek",
+      "adapter": "openai_compat",
+      "base_url": "https://api.deepseek.com",
+      "model": "deepseek-flash",
+      "key_env": "DEEPSEEK_API_KEY",
+      "timeout_ms": 6000,
+      "max_attempts": 2,
+      "max_tokens": 1024,
+      "openai": {
+        "path": "/chat/completions",
+        "auth_header": "Authorization",
+        "auth_prefix": "Bearer ",
+        "response_format": "json_object",
+        "max_tokens_field": "max_tokens"
+      },
+      "extra_headers": {},
+      "extra_body": {
+        "_comment": "provider quirks go here as top-level request fields, e.g. a thinking switch if the docs require one"
+      }
+    }
+  ]
+}

@@ -1,0 +1,37 @@
+{
+  "_comment": "Generic OpenAI-compatible endpoint (OpenAI itself, Yandex AI Studio OpenAI-compatible API, OpenRouter-like gateways, a local llama.cpp / Ollama server). Replace base_url / model / key_env / auth settings with the values from your provider's documentation - all of them are [НЕ ПРОВЕРЕНО] here.",
+  "total_deadline_ms": 8000,
+  "providers": [
+    {
+      "name": "generic",
+      "adapter": "openai_compat",
+      "base_url": "https://api.openai.com/v1",
+      "model": "MODEL_ID_FROM_PROVIDER_DOCS",
+      "key_env": "OPENAI_COMPAT_API_KEY",
+      "timeout_ms": 6000,
+      "max_attempts": 2,
+      "max_tokens": 1024,
+      "openai": {
+        "path": "/chat/completions",
+        "auth_header": "Authorization",
+        "auth_prefix": "Bearer ",
+        "response_format": "json_schema",
+        "max_tokens_field": "max_completion_tokens"
+      },
+      "extra_headers": {
+        "_comment": "e.g. OpenRouter: \"HTTP-Referer\" / \"X-Title\"; Yandex: a folder id header if its docs require one. Values are treated as secrets (redacted in dump-request) unless listed in public_headers"
+      },
+      "public_headers": []
+    },
+    {
+      "name": "local",
+      "adapter": "openai_compat",
+      "_comment": "keyless local server over plain http (allow_http is required for http://)",
+      "base_url": "http://127.0.0.1:8080/v1",
+      "allow_http": true,
+      "model": "local-model",
+      "timeout_ms": 8000,
+      "openai": { "response_format": "json_object" }
+    }
+  ]
+}

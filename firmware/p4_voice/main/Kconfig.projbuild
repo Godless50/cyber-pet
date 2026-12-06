@@ -1,0 +1,168 @@
+menu "CyberPet P4 Voice (Stage 3)"
+
+    menu "LLM Providers (DeepSeek primary)"
+        config CP_LLM_DEEPSEEK_BASE_URL
+            string "DeepSeek base URL"
+            default "https://api.deepseek.com"
+
+        config CP_LLM_DEEPSEEK_MODEL
+            string "DeepSeek model ID"
+            default "deepseek-flash"
+
+        config CP_LLM_DEEPSEEK_API_KEY
+            string "DeepSeek API key (leave empty in git; prefer NVS set-key)"
+            default ""
+
+        config CP_LLM_DEEPSEEK_TIMEOUT_MS
+            int "DeepSeek attempt timeout (ms)"
+            range 1000 15000
+            default 6000
+
+        config CP_LLM_DEEPSEEK_MAX_TOKENS
+            int "DeepSeek max_tokens"
+            range 128 4096
+            default 1024
+
+        config CP_LLM_STREAM_ENABLE
+            bool "Enable LLM SSE streaming with early sentence TTS"
+            default y
+
+        config CP_LLM_FALLBACK_ANTHROPIC
+            bool "Enable secondary Anthropic fallback provider"
+            default n
+
+        config CP_LLM_ANTHROPIC_BASE_URL
+            string "Anthropic base URL"
+            depends on CP_LLM_FALLBACK_ANTHROPIC
+            default "https://api.anthropic.com"
+
+        config CP_LLM_ANTHROPIC_MODEL
+            string "Anthropic model ID"
+            depends on CP_LLM_FALLBACK_ANTHROPIC
+            default "claude-haiku-5-5"
+
+        config CP_LLM_ANTHROPIC_API_KEY
+            string "Anthropic API key (leave empty in git; prefer NVS)"
+            depends on CP_LLM_FALLBACK_ANTHROPIC
+            default ""
+
+        config CP_LLM_TOTAL_DEADLINE_MS
+            int "Total LLM chain deadline (ms)"
+            range 2000 20000
+            default 8000
+    endmenu
+
+    menu "Speech (Speechify TTS simba-3.5 + STT)"
+        config CP_TTS_SPEECHIFY_API_KEY
+            string "Speechify API key (leave empty in git; prefer NVS set-key speechify)"
+            default ""
+
+        config CP_TTS_SPEECHIFY_VOICE_ID
+            string "Speechify voice_id"
+            default ""
+
+        config CP_TTS_SPEECHIFY_MODEL
+            string "Speechify model ID"
+            default "simba-3.5"
+
+        config CP_TTS_SPEECHIFY_LANGUAGE
+            string "Speechify language code (e.g. ru-RU)"
+            default "ru-RU"
+
+        config CP_STT_BASE_URL
+            string "STT base URL (Deepgram or local LAN GigaAM/sherpa-onnx gateway)"
+            default "https://api.deepgram.com"
+
+        config CP_STT_DEEPGRAM_API_KEY
+            string "STT API key (leave empty for keyless LAN STT or set via NVS)"
+            default ""
+
+        config CP_STT_LIVE_WS_ENABLE
+            bool "Use live WebSocket STT (with REST fallback)"
+            default y
+
+        config CP_TURN_DEADLINE_MS
+            int "Hard end-of-speech turn deadline (ms)"
+            range 5000 60000
+            default 30000
+    endmenu
+
+    menu "Wi-Fi & Time"
+        config CP_WIFI_SSID
+            string "Default Wi-Fi SSID (2.4 GHz, overridden by NVS)"
+            default ""
+
+        config CP_WIFI_PASSWORD
+            string "Default Wi-Fi Password (leave empty in git; prefer NVS)"
+            default ""
+
+        config CP_WIFI_SOFTAP_SSID
+            string "Fallback SoftAP SSID when unconfigured"
+            default "CyberPet-Setup"
+
+        config CP_SNTP_TIMEZONE
+            string "POSIX TZ string (default UTC+3 Moscow)"
+            default "MSK-3"
+    endmenu
+
+    menu "Hardware Pinout (JC-ESP32P4-M3-DEV)"
+        config CP_ES8311_I2C_SDA_GPIO
+            int "ES8311 I2C SDA GPIO"
+            default 7
+
+        config CP_ES8311_I2C_SCL_GPIO
+            int "ES8311 I2C SCL GPIO"
+            default 8
+
+        config CP_I2S_MCLK_GPIO
+            int "I2S0 MCLK GPIO"
+            default 13
+
+        config CP_I2S_BCLK_GPIO
+            int "I2S0 BCLK GPIO"
+            default 12
+
+        config CP_I2S_LRCK_GPIO
+            int "I2S0 LRCK GPIO"
+            default 10
+
+        config CP_I2S_DOUT_GPIO
+            int "I2S0 DOUT (Speaker) GPIO"
+            default 9
+
+        config CP_I2S_DIN_GPIO
+            int "I2S0 DIN (Mic: 11 per ESPHome, 48 per schematic)"
+            default 11
+
+        config CP_PA_CTRL_GPIO
+            int "NS4150 Amplifier PA_CTRL GPIO"
+            default 53
+
+        config CP_S3_UART_TX_GPIO
+            int "UART1 TX to ESP32-S3 GPIO (JP1)"
+            default 1
+
+        config CP_S3_UART_RX_GPIO
+            int "UART1 RX from ESP32-S3 GPIO (JP1)"
+            default 2
+
+        config CP_VISION_UART_TX_GPIO
+            int "UART2 TX to P4 #1 Vision GPIO (JP1)"
+            default 3
+
+        config CP_VISION_UART_RX_GPIO
+            int "UART2 RX from P4 #1 Vision GPIO (JP1)"
+            default 4
+
+        config CP_WAKE_BTN_GPIO
+            int "Push-to-talk / Wake button GPIO (-1 to disable)"
+            range -1 54
+            default 5
+
+        config CP_VAD_RMS_THRESHOLD
+            int "VAD speech onset RMS threshold (int16 scale)"
+            range 100 10000
+            default 750
+    endmenu
+
+endmenu

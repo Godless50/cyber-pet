@@ -1,0 +1,368 @@
+menu "CyberPet S3"
+
+    menu "Pins (spec 10.3)"
+        config CP_PIN_ESC
+            int "ESC signal GPIO (50 Hz servo pulse)"
+            range 0 48
+            default 4
+        config CP_PIN_DRV_IN1
+            int "DRV8833 IN1 GPIO (steering motor)"
+            range 0 48
+            default 5
+        config CP_PIN_DRV_IN2
+            int "DRV8833 IN2 GPIO (steering motor)"
+            range 0 48
+            default 6
+        config CP_PIN_ADC_STEER
+            int "ADC GPIO: steering servo potentiometer wiper"
+            range 1 10
+            default 1
+            help
+                Must be an ADC1 pin (GPIO1..10 on the ESP32-S3).
+        config CP_PIN_ADC_VBAT_DRIVE
+            int "ADC GPIO: drive battery divider"
+            range 1 10
+            default 2
+        config CP_PIN_ADC_VBAT_LOGIC
+            int "ADC GPIO: logic battery divider"
+            range 1 10
+            default 7
+        config CP_PIN_P4_TX
+            int "P4 link UART1 TX GPIO"
+            range 0 48
+            default 17
+        config CP_PIN_P4_RX
+            int "P4 link UART1 RX GPIO"
+            range 0 48
+            default 18
+        config CP_PIN_PC_TX
+            int "PC link UART0 TX GPIO"
+            range 0 48
+            default 43
+            depends on CP_PC_LINK_UART0
+        config CP_PIN_PC_RX
+            int "PC link UART0 RX GPIO"
+            range 0 48
+            default 44
+            depends on CP_PC_LINK_UART0
+    endmenu
+
+    menu "Links"
+        choice CP_PC_LINK
+            prompt "PC link transport"
+            default CP_PC_LINK_UART0
+            help
+                The PC link carries binary frames (docs/protocol.md). Which USB port of the
+                devkit reaches the PC depends on the board [NOT MEASURED: exact board model unknown].
+            config CP_PC_LINK_UART0
+                bool "UART0 (devkit USB-UART bridge port, GPIO43/44)"
+            config CP_PC_LINK_USB_SERIAL_JTAG
+                bool "USB Serial/JTAG (native USB port, GPIO19/20)"
+        endchoice
+        config CP_PC_LINK_BAUD
+            int "PC link UART0 baud rate"
+            depends on CP_PC_LINK_UART0
+            range 9600 2000000
+            default 921600
+        config CP_P4_LINK_ENABLE
+            bool "Enable the P4 link on UART1"
+            default y
+        config CP_P4_LINK_BAUD
+            int "P4 link UART1 baud rate"
+            depends on CP_P4_LINK_ENABLE
+            range 9600 2000000
+            default 921600
+        choice CP_TELEMETRY_ROUTE
+            prompt "Where TELEMETRY and EVENT frames go"
+            default CP_TELEMETRY_ROUTE_ALL
+            config CP_TELEMETRY_ROUTE_ALL
+                bool "All links"
+            config CP_TELEMETRY_ROUTE_ACTIVE
+                bool "Only the link that sent the last valid HEARTBEAT (all links before the first one)"
+        endchoice
+    endmenu
+
+    menu "ESC / throttle"
+        config CP_ESC_ARMING_MS
+            int "Neutral hold after power-up before any non-neutral pulse, ms"
+            range 3000 10000
+            default 3000
+            help
+                Spec 4.2: not less than 3 s. [NOT MEASURED] for the actual ESC.
+        config CP_THROTTLE_LIMIT_CEILING_PERMILLE
+            int "Compile-time throttle ceiling, permille of the full ESC span"
+            range 0 1000
+            default 300
+            help
+                SERVICE SET_THROTTLE_LIMIT can never exceed this. 300 = +-150 us around 1500 us.
+        config CP_THROTTLE_LIMIT_DEFAULT_PERMILLE
+            int "Throttle limit at boot (without a stored value), permille of full span"
+            range 0 1000
+            default 200
+            help
+                Clamped to the ceiling. A class-380 motor on 2S is too lively indoors (spec 4.2).
+        config CP_THROTTLE_LIMIT_PERSIST
+            bool "Store SET_THROTTLE_LIMIT in NVS"
+            default y
+        config CP_THROTTLE_ACCEL_PERMILLE_PER_S
+            int "Acceleration ramp, permille of the limit per second"
+            range 1 60000
+            default 1000
+        config CP_THROTTLE_DECEL_PERMILLE_PER_S
+            int "Deceleration ramp (faster), permille of the limit per second"
+            range 1 60000
+            default 4000
+        config CP_THROTTLE_MAX_RAMP_DOWN_MS
+            int "Maximum time of a ramp to neutral (e.g. MOTION_CMD expiry), ms"
+            range 0 2000
+            default 250
+            help
+                Upper bound from any throttle to exact neutral 1500 us. The deceleration rate is raised
+                if needed to meet it; it holds in real time even when the control loop was late.
+                0 = derived from the deceleration rate. STOP / ESTOP / cutoff are immediate anyway.
+        config CP_ESC_SPAN_US
+            int "Full ESC span from neutral 1500 us, us"
+            range 100 500
+            default 500
+        config CP_ESC_DEADBAND_US
+            int "Jump over the ESC neutral deadband, us [NOT MEASURED]"
+            range 0 100
+            default 0
+            help
+                Smallest offset from 1500 us at which the motor starts to turn (stage 0
+                measurement). Non-zero commands start at neutral +- this value.
+        choice CP_REVERSE_MODE
+            prompt "Reverse handling [NOT MEASURED]"
+            default CP_REVERSE_DIRECT
+            config CP_REVERSE_DIRECT
+                bool "Direct (crawler mode: reverse pulse = reverse)"
+            config CP_REVERSE_DOUBLE_TAP
+                bool "Double tap (fwd/brake/rev ESC: brake pulse, neutral, reverse)"
+            config CP_REVERSE_DISABLED
+                bool "Disabled (negative throttle is NACKed UNSUPPORTED)"
+        endchoice
+        config CP_REVERSE_DIR_CHANGE_NEUTRAL_MS
+            int "Minimum neutral dwell when the direction flips, ms (gearbox protection)"
+            range 0 2000
+            default 250
+        config CP_REVERSE_DT_BRAKE_US
+            int "Double tap: brake pulse, us below neutral [NOT MEASURED]"
+            depends on CP_REVERSE_DOUBLE_TAP
+            range 0 500
+            default 150
+            help
+                The brake pulse goes in the REVERSE direction (pulse below 1500 us) while the car stands
+                or still rolls forward. It is NOT scaled by the runtime throttle limit (a small limit
+                must not hide it in the ESC deadband); it is bounded only by this option, by the
+                compile-time ceiling span and by the hard 1000..2000 us clamp.
+        config CP_REVERSE_DT_BRAKE_MS
+            int "Double tap: brake pulse duration, ms"
+            depends on CP_REVERSE_DOUBLE_TAP
+            range 20 2000
+            default 150
+        config CP_REVERSE_DT_NEUTRAL_MS
+            int "Double tap: neutral after the brake pulse, ms"
+            depends on CP_REVERSE_DOUBLE_TAP
+            range 20 2000
+            default 150
+    endmenu
+
+    menu "Steering"
+        config CP_STEER_RIGHT_IS_ADC_HIGH
+            bool "Steering right = higher potentiometer ADC reading [NOT MEASURED]"
+            default y
+            help
+                Checked at first power-up with the wheels in the air: command steer +500; if the
+                wheels turn LEFT, flip this option. Motor polarity is detected by calibration.
+        config CP_STEER_DUTY_LIMIT_PERMILLE
+            int "H-bridge duty limit, permille (servo motor voltage [NOT MEASURED])"
+            range 50 1000
+            default 500
+        config CP_STEER_MIN_DUTY_PERMILLE
+            int "Minimum effective duty, permille [NOT MEASURED]"
+            range 0 1000
+            default 120
+        config CP_STEER_KP_X1000
+            int "Kp x1000 (duty permille per permille of error)"
+            range 0 100000
+            default 3000
+        config CP_STEER_KI_X1000
+            int "Ki x1000 (per second)"
+            range 0 100000
+            default 0
+        config CP_STEER_KD_X1000
+            int "Kd x1000 (duty permille per permille/s)"
+            range 0 100000
+            default 0
+        config CP_STEER_DEADBAND_PERMILLE
+            int "Deadband around the target, permille (no hum at target)"
+            range 1 100
+            default 15
+        config CP_STEER_SOFT_MARGIN_PERMILLE
+            int "Soft limit margin inside each measured end stop, permille of the span"
+            range 0 300
+            default 50
+        config CP_STEER_CAL_DUTY_PERMILLE
+            int "Calibration duty (slow approach to the end stops), permille [NOT MEASURED]"
+            range 50 1000
+            default 250
+        config CP_STEER_CAL_TIMEOUT_MS
+            int "Calibration timeout per direction, ms"
+            range 500 20000
+            default 4000
+        config CP_STEER_STALL_DUTY_PERMILLE
+            int "Stall protection: duty threshold, permille"
+            range 50 1000
+            default 250
+        config CP_STEER_STALL_MS
+            int "Stall protection: time without progress at duty >= threshold, ms"
+            range 50 5000
+            default 500
+        config CP_STEER_STALL_LOW_MS
+            int "Stall protection: time without progress at any smaller non-zero duty, ms"
+            range 50 10000
+            default 1500
+        config CP_STEER_DRIVE_BUDGET_MS
+            int "Stall protection: cumulative drive-without-progress budget, ms"
+            range 100 30000
+            default 3000
+        config CP_STEER_STOP_BRAKE
+            bool "Zero drive = brake (both inputs high) instead of coast (both low)"
+            default n
+            help
+                Default coast: no current at rest, the gearbox holds the wheels by friction.
+                Brake shorts the motor: holds better against pushing, but draws no extra power.
+        config CP_STEER_PWM_FREQ_HZ
+            int "DRV8833 PWM frequency, Hz"
+            range 1000 50000
+            default 20000
+    endmenu
+
+    menu "Batteries"
+        config CP_VBAT_DRIVE_R_TOP_OHM
+            int "Drive divider top resistor, ohm"
+            range 1000 10000000
+            default 100000
+        config CP_VBAT_DRIVE_R_BOTTOM_OHM
+            int "Drive divider bottom resistor, ohm"
+            range 1000 10000000
+            default 33000
+        config CP_VBAT_DRIVE_GAIN_PERMILLE
+            int "Drive voltage gain trim, permille (multimeter calibration)"
+            range 800 1200
+            default 1000
+        config CP_VBAT_DRIVE_OFFSET_MV
+            int "Drive voltage offset trim, mV"
+            range -1000 1000
+            default 0
+        config CP_VBAT_LOGIC_R_TOP_OHM
+            int "Logic divider top resistor, ohm"
+            range 1000 10000000
+            default 100000
+        config CP_VBAT_LOGIC_R_BOTTOM_OHM
+            int "Logic divider bottom resistor, ohm"
+            range 1000 10000000
+            default 33000
+        config CP_VBAT_LOGIC_GAIN_PERMILLE
+            int "Logic voltage gain trim, permille"
+            range 800 1200
+            default 1000
+        config CP_VBAT_LOGIC_OFFSET_MV
+            int "Logic voltage offset trim, mV"
+            range -1000 1000
+            default 0
+        config CP_VBAT_DRIVE_WARN_MV
+            int "Drive battery warning, mV (2S: 3.5 V/cell)"
+            range 1000 20000
+            default 7000
+        config CP_VBAT_DRIVE_CUTOFF_MV
+            int "Drive battery cutoff (motion inhibited), mV (2S: 3.3 V/cell)"
+            range 1000 20000
+            default 6600
+        config CP_VBAT_DRIVE_RECOVER_MV
+            int "Drive battery cutoff release, mV (and throttle neutral)"
+            range 1000 20000
+            default 7200
+        config CP_VBAT_DRIVE_LOAD_CUTOFF_MV
+            int "Drive battery cutoff even under load, mV (0 = off)"
+            range 0 20000
+            default 6000
+        config CP_VBAT_LOGIC_WARN_MV
+            int "Logic battery warning, mV"
+            range 1000 20000
+            default 7000
+        config CP_VBAT_LOGIC_CUTOFF_MV
+            int "Logic battery cutoff (motion inhibited), mV"
+            range 1000 20000
+            default 6600
+        config CP_VBAT_LOGIC_RECOVER_MV
+            int "Logic battery cutoff release, mV"
+            range 1000 20000
+            default 7200
+        config CP_VBAT_PERSIST_MS
+            int "Threshold persistence time, ms"
+            range 100 30000
+            default 2000
+        config CP_VBAT_DRIVE_ABSENT_MV
+            int "Drive battery / ESC unpowered below, mV [NOT MEASURED]"
+            range 0 8000
+            default 4500
+            help
+                Near the voltage at which the ESC would brown out. Any dip below it for
+                CP_VBAT_DRIVE_ABSENT_PERSIST_MS disarms the ESC and forces a fresh neutral hold
+                (CONFIG_CP_ESC_ARMING_MS) once the voltage is back. The divider MUST be on the ESC side
+                of the power switch / fuse, otherwise the firmware cannot see the ESC lose power.
+        config CP_VBAT_DRIVE_ABSENT_PERSIST_MS
+            int "Drive battery / ESC unpowered: persistence, ms"
+            range 5 1000
+            default 50
+        config CP_VBAT_ABSENT_MV
+            int "Logic battery counts as not connected below, mV"
+            range 0 5000
+            default 2000
+        choice CP_VBAT_DRIVE_ABSENT
+            prompt "Drive battery absent"
+            default CP_VBAT_DRIVE_ABSENT_CUTOFF
+            config CP_VBAT_DRIVE_ABSENT_CUTOFF
+                bool "Cutoff: throttle blocked, ESC re-armed (3 s neutral) on reconnect"
+            config CP_VBAT_DRIVE_ABSENT_IGNORE
+                bool "Ignore (divider not wired yet)"
+        endchoice
+        choice CP_VBAT_LOGIC_ABSENT
+            prompt "Logic battery absent"
+            default CP_VBAT_LOGIC_ABSENT_IGNORE
+            config CP_VBAT_LOGIC_ABSENT_IGNORE
+                bool "Ignore (bench: board powered from USB)"
+            config CP_VBAT_LOGIC_ABSENT_CUTOFF
+                bool "Cutoff"
+        endchoice
+        config CP_VBAT_QUIET_THROTTLE_PERMILLE
+            int "Drive voltage is judged only below this |throttle|, permille"
+            range 0 1000
+            default 50
+        config CP_VBAT_SETTLE_MS
+            int "...and after this settle time, ms"
+            range 0 10000
+            default 500
+    endmenu
+
+    menu "Control loop"
+        config CP_CONTROL_PERIOD_MS
+            int "Control period, ms"
+            range 2 20
+            default 5
+        config CP_CONTROL_OVERRUN_MS
+            int "Period above this latches CP_FAULT_LOOP_OVERRUN, ms"
+            range 10 200
+            default 25
+        config CP_CONTROL_CORE
+            int "Core of the control task"
+            range 0 1
+            default 1
+        config CP_TELEMETRY_PERIOD_MS
+            int "Default telemetry period, ms"
+            range 20 1000
+            default 50
+    endmenu
+
+endmenu

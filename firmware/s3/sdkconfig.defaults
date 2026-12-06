@@ -1,0 +1,35 @@
+# CyberPet S3 defaults. Generated sdkconfig is not committed.
+
+# Flash: N16R8 module, 16 MB. PSRAM is not needed by stage 1 (left disabled).
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+
+# FreeRTOS 1 kHz tick: 5 ms control period, 1-2 ms UART read timeouts for the 5 ms idle flush.
+CONFIG_FREERTOS_HZ=1000
+
+# Task watchdog: fed by the control task, panics (-> reboot) when it stops.
+CONFIG_ESP_TASK_WDT_EN=y
+CONFIG_ESP_TASK_WDT_INIT=y
+CONFIG_ESP_TASK_WDT_PANIC=y
+CONFIG_ESP_TASK_WDT_TIMEOUT_S=1
+CONFIG_ESP_INT_WDT=y
+
+# Brownout detector on (resets the chip on a sagging logic supply).
+CONFIG_ESP_BROWNOUT_DET=y
+
+# Panic: reboot. No console, so nothing is printed and the reboot is immediate.
+CONFIG_ESP_SYSTEM_PANIC_PRINT_REBOOT=y
+# Core dump and PSRAM components are not part of this build (COMPONENTS main in CMakeLists.txt).
+
+# The PC link (UART0 or USB Serial/JTAG) carries binary frames: no text console on it.
+# ESP_LOG output is re-routed into LOG frames by the firmware (cp_link.c).
+CONFIG_ESP_CONSOLE_NONE=y
+CONFIG_ESP_CONSOLE_SECONDARY_NONE=y
+CONFIG_LOG_DEFAULT_LEVEL_INFO=y
+CONFIG_LOG_COLORS=n
+# Bootloader text before the app starts is tolerated by the frame parser; keep it short.
+CONFIG_BOOTLOADER_LOG_LEVEL_WARN=y
+
+# UART ISR in IRAM: bytes keep arriving into the ring buffer while flash (NVS) is written.
+CONFIG_UART_ISR_IN_IRAM=y
