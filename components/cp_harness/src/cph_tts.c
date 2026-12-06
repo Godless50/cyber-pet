@@ -51,10 +51,45 @@ void cph_tts_cfg_defaults(cph_tts_cfg_t *cfg)
     cfg->send_previous_text = true;
 }
 
+void cph_tts_speechify_cfg_defaults(cph_tts_cfg_t *cfg)
+{
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->magic = CPH_CFG_MAGIC;
+    cfg->name = "speechify";
+    cfg->base_url = "https://api.speechify.ai";
+    cfg->api_key = "";
+    cfg->auth_header = "Authorization";
+    cfg->voice_id = "";
+    cfg->models[0] = "simba-3.5";
+    cfg->model_count = 1;
+    cfg->output_format = "pcm_16000";
+    cfg->format = cph_pcm_default();
+    cfg->language_code = "ru-RU";
+    cfg->language_code_skip = NULL;
+    cfg->stability_pct = -1;
+    cfg->similarity_pct = -1;
+    cfg->style_pct = -1;
+    cfg->speed_pct = -1;
+    cfg->use_speaker_boost = -1;
+    cfg->optimize_streaming_latency = -1;
+    cfg->extra_query = "";
+    cfg->extra_body_json = NULL;
+    cfg->timeout_ms = 15000;
+    cfg->max_attempts = 1;
+    cfg->max_text_bytes = 1000;
+    cfg->send_previous_text = false;
+}
+
 const cph_tts_adapter_t *cph_tts_adapter_find(const char *id)
 {
-    if (id != NULL && strcmp(id, cph_tts_elevenlabs.id) == 0) {
+    if (id == NULL) {
+        return NULL;
+    }
+    if (strcmp(id, cph_tts_elevenlabs.id) == 0) {
         return &cph_tts_elevenlabs;
+    }
+    if (strcmp(id, cph_tts_speechify.id) == 0) {
+        return &cph_tts_speechify;
     }
     return NULL;
 }
@@ -193,6 +228,109 @@ static void el_error(const cph_tts_cfg_t *cfg, int status, const char *body, siz
 }
 
 const cph_tts_adapter_t cph_tts_elevenlabs = {"elevenlabs", el_build, el_error};
+
+/* ---- Speechify adapter (POST {base_url}/v1/audio/stream) ---- */
+
+static cph_status_t sp_build(const cph_tts_cfg_t *cfg, size_t model_index, const char *text, cph_request_t *req)
+{
+    size_t len;
+    cJSON *root;
+    cph_status_t st;
+    bool ok;
+    const char *model = cfg->models[model_index];
+    req->header_count = 0;
+    req->body_len = 0;
+    if (!cph_build_url(req->url, req->url_cap, cfg->base_url, "/v1/audio/stream")) {
+        return CPH_ERR_NO_SPACE;
+    }
+    len = strlen(req->url);
+    if (cfg->extra_query[0] != '\0') {
+        size_t el = strlen(cfg->extra_query);
+        if (len + el + 2 >= req->url_cap) {
+            return CPH_ERR_NO_SPACE;
+        }
+        req->url[len++] = '?';
+        memcpy(req->url + len, cfg->extra_query, el + 1);
+    }
+    if (!cph_req_add_header(req, "Content-Type", "application/json", false)) {
+        return CPH_ERR_NO_SPACE;
+    }
+    if (cfg->api_key[0] != '\0') {
+        size_t kl = strlen(cfg->api_key);
+        if (7u + kl >= req->auth_cap) {
+            return CPH_ERR_NO_SPACE;
+        }
+        memcpy(req->auth_value, "Bearer ", 7u);
+        memcpy(req->auth_value + 7u, cfg->api_key, kl + 1u);
+        if (!cph_req_add_header(req, cfg->auth_header, req->auth_value, true)) {
+            return CPH_ERR_NO_SPACE;
+        }
+    }
+    root = cJSON_CreateObject();
+    if (root == NULL) {
+        return CPH_ERR_JSON;
+    }
+    ok = cJSON_AddItemToObjectCS(root, "input", cJSON_CreateStringReference(text)) &&
+         cJSON_AddItemToObjectCS(root, "voice_id", cJSON_CreateStringReference(cfg->voice_id)) &&
+         cJSON_AddItemToObjectCS(root, "model", cJSON_CreateStringReference(model));
+    if (ok && cfg->output_format[0] != '\0') {
+        ok = cJSON_AddItemToObjectCS(root, "output_format", cJSON_CreateStringReference(cfg->output_format));
+    }
+    if (ok && cfg->language_code[0] != '\0' &&
+        (cfg->language_code_skip == NULL || cfg->language_code_skip[0] == '\0' ||
+         strstr(model, cfg->language_code_skip) == NULL)) {
+        ok = cJSON_AddItemToObjectCS(root, "language", cJSON_CreateStringReference(cfg->language_code));
+    }
+    if (ok && !cph_merge_extra_body(root, cfg->extra_body_json)) {
+        cJSON_Delete(root);
+        return CPH_ERR_CONFIG;
+    }
+    if (!ok) {
+        cJSON_Delete(root);
+        return CPH_ERR_JSON;
+    }
+    st = cph_req_print_body(req, root);
+    cJSON_Delete(root);
+    return st;
+}
+
+static void sp_error(const cph_tts_cfg_t *cfg, int status, const char *body, size_t len, cph_outcome_t *outcome,
+                     char *etype, size_t tcap, char *emsg, size_t mcap)
+{
+    bool tc;
+    cJSON *root;
+    const cJSON *err_obj;
+    const char *type = NULL, *msg = NULL;
+    *outcome = cph_classify_http_status(status);
+    etype[0] = '\0';
+    emsg[0] = '\0';
+    root = cph_json_parse_limited(body, len, &tc);
+    err_obj = cJSON_GetObjectItemCaseSensitive(root, "error");
+    if (cJSON_IsObject(err_obj)) {
+        type = cph_json_get_str(err_obj, "type");
+        if (type == NULL) {
+            type = cph_json_get_str(err_obj, "code");
+        }
+        msg = cph_json_get_str(err_obj, "message");
+    } else {
+        type = cph_json_get_str(root, "code");
+        if (type == NULL) {
+            type = cph_json_get_str(root, "type");
+        }
+        msg = cph_json_get_str(root, "message");
+    }
+    if (type != NULL) {
+        cph_copy_clipped(etype, tcap, type, strlen(type));
+    }
+    if (msg != NULL) {
+        cph_copy_clipped(emsg, mcap, msg, strlen(msg));
+    }
+    cJSON_Delete(root);
+    cph_redact_secret(etype, cfg->api_key);
+    cph_redact_secret(emsg, cfg->api_key);
+}
+
+const cph_tts_adapter_t cph_tts_speechify = {"speechify", sp_build, sp_error};
 
 /* ---- chain ---- */
 

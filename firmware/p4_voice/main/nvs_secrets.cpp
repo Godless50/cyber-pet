@@ -63,9 +63,12 @@ esp_err_t NvsSecretsStore::load(VoiceSecrets &out) const noexcept {
     out.enable_anthropic_fallback = false;
 #endif
 
+    load_secret_field(handle, "stt_url", CONFIG_CP_STT_BASE_URL, out.stt_base_url);
     load_secret_field(handle, "dg_key", CONFIG_CP_STT_DEEPGRAM_API_KEY, out.deepgram_api_key);
-    load_secret_field(handle, "el_key", CONFIG_CP_TTS_ELEVENLABS_API_KEY, out.elevenlabs_api_key);
-    load_secret_field(handle, "el_voice", CONFIG_CP_TTS_ELEVENLABS_VOICE_ID, out.elevenlabs_voice_id);
+    load_secret_field(handle, "sp_key", CONFIG_CP_TTS_SPEECHIFY_API_KEY, out.speechify_api_key);
+    load_secret_field(handle, "sp_voice", CONFIG_CP_TTS_SPEECHIFY_VOICE_ID, out.speechify_voice_id);
+    load_secret_field(handle, "sp_model", CONFIG_CP_TTS_SPEECHIFY_MODEL, out.speechify_model);
+    load_secret_field(handle, "sp_lang", CONFIG_CP_TTS_SPEECHIFY_LANGUAGE, out.speechify_language);
     load_secret_field(handle, "wifi_ssid", CONFIG_CP_WIFI_SSID, out.wifi_ssid);
     load_secret_field(handle, "wifi_pass", CONFIG_CP_WIFI_PASSWORD, out.wifi_password);
 
@@ -83,21 +86,17 @@ esp_err_t NvsSecretsStore::load(VoiceSecrets &out) const noexcept {
 #else
     out.live_stt_ws = false;
 #endif
-#ifdef CONFIG_CP_TTS_WS_ENABLE
-    out.tts_ws = true;
-#else
-    out.tts_ws = false;
-#endif
+
 
     if (handle != 0) {
         nvs_close(handle);
     }
 
-    ESP_LOGI(kTag, "Config loaded: deepseek=%s (model=%s), deepgram=%s, elevenlabs=%s, wifi=%s",
+    ESP_LOGI(kTag, "Config loaded: deepseek=%s (model=%s), deepgram=%s, speechify=%s, wifi=%s",
              out.deepseek_api_key.empty() ? "MISSING" : "SET",
              out.deepseek_model.c_str(),
              out.deepgram_api_key.empty() ? "MISSING" : "SET",
-             out.elevenlabs_api_key.empty() ? "MISSING" : "SET",
+             out.speechify_api_key.empty() ? "MISSING" : "SET",
              out.wifi_ssid.empty() ? "UNSET" : "SET");
     return ESP_OK;
 }

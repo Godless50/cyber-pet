@@ -30,7 +30,7 @@ bool g_audio_ok = false;
 
 int cmd_set_key(int argc, char **argv) {
     if (argc != 3) {
-        std::printf("Usage: set-key <deepseek|anthropic|deepgram|elevenlabs|voice_id> <value>\n");
+        std::printf("Usage: set-key <deepseek|anthropic|speechify|voice_id|deepgram|stt_url> <value>\n");
         return 1;
     }
     const std::string_view which{argv[1]};
@@ -39,12 +39,14 @@ int cmd_set_key(int argc, char **argv) {
         nvs_key = "ds_key";
     } else if (which == "anthropic") {
         nvs_key = "ant_key";
+    } else if (which == "speechify") {
+        nvs_key = "sp_key";
+    } else if (which == "voice_id") {
+        nvs_key = "sp_voice";
     } else if (which == "deepgram") {
         nvs_key = "dg_key";
-    } else if (which == "elevenlabs") {
-        nvs_key = "el_key";
-    } else if (which == "voice_id") {
-        nvs_key = "el_voice";
+    } else if (which == "stt_url") {
+        nvs_key = "stt_url";
     } else {
         std::printf("Unknown key slot '%s'\n", argv[1]);
         return 1;
@@ -128,7 +130,7 @@ void start_console() {
     }
 
     const esp_console_cmd_t cmds[] = {
-        {"set-key", "Save API key to NVS (deepseek|anthropic|deepgram|elevenlabs|voice_id)", nullptr, &cmd_set_key, nullptr},
+        {"set-key", "Save API key to NVS (deepseek|anthropic|speechify|voice_id|deepgram|stt_url)", nullptr, &cmd_set_key, nullptr},
         {"set-wifi", "Save Wi-Fi SSID & password to NVS", nullptr, &cmd_set_wifi, nullptr},
         {"ask", "Send a text prompt directly to DeepSeek harness", nullptr, &cmd_ask, nullptr},
         {"status", "Print Wi-Fi, S3 telemetry, audio, and PSRAM status", nullptr, &cmd_status, nullptr},

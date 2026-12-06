@@ -52,25 +52,33 @@ menu "CyberPet P4 Voice (Stage 3)"
             default 8000
     endmenu
 
-    menu "Speech (ADR-019: Deepgram STT + ElevenLabs TTS)"
+    menu "Speech (Speechify TTS simba-3.5 + STT)"
+        config CP_TTS_SPEECHIFY_API_KEY
+            string "Speechify API key (leave empty in git; prefer NVS set-key speechify)"
+            default ""
+
+        config CP_TTS_SPEECHIFY_VOICE_ID
+            string "Speechify voice_id"
+            default ""
+
+        config CP_TTS_SPEECHIFY_MODEL
+            string "Speechify model ID"
+            default "simba-3.5"
+
+        config CP_TTS_SPEECHIFY_LANGUAGE
+            string "Speechify language code (e.g. ru-RU)"
+            default "ru-RU"
+
+        config CP_STT_BASE_URL
+            string "STT base URL (Deepgram or local LAN GigaAM/sherpa-onnx gateway)"
+            default "https://api.deepgram.com"
+
         config CP_STT_DEEPGRAM_API_KEY
-            string "Deepgram API key (leave empty in git; prefer NVS)"
+            string "STT API key (leave empty for keyless LAN STT or set via NVS)"
             default ""
 
         config CP_STT_LIVE_WS_ENABLE
-            bool "Use live Deepgram WebSocket STT (with REST fallback)"
-            default y
-
-        config CP_TTS_ELEVENLABS_API_KEY
-            string "ElevenLabs API key (leave empty in git; prefer NVS)"
-            default ""
-
-        config CP_TTS_ELEVENLABS_VOICE_ID
-            string "ElevenLabs voice_id"
-            default ""
-
-        config CP_TTS_WS_ENABLE
-            bool "Use ElevenLabs WebSocket stream-input TTS (with HTTP fallback)"
+            bool "Use live WebSocket STT (with REST fallback)"
             default y
 
         config CP_TURN_DEADLINE_MS

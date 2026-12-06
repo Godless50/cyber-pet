@@ -236,6 +236,82 @@ void test_voice_config_deepseek() {
     assert(st == CPH_OK);
 }
 
+
+void test_speechify_tts_adapter() {
+    assert(cph_tts_adapter_find("speechify") == &cph_tts_speechify);
+    assert(cph_tts_adapter_find("elevenlabs") == &cph_tts_elevenlabs);
+
+    cp::voice::VoiceSecrets sec{};
+    sec.speechify_api_key.set("sp-test-secret-key-987654");
+    sec.speechify_voice_id.set("geffen_32");
+    sec.speechify_model.set("simba-3.5");
+    sec.speechify_language.set("ru-RU");
+
+    cph_tts_cfg_t tcfg{};
+    cp::voice::build_speechify_tts_cfg(sec, tcfg);
+    assert(std::strcmp(tcfg.base_url, "https://api.speechify.ai") == 0);
+    assert(std::strcmp(tcfg.models[0], "simba-3.5") == 0);
+    assert(std::strcmp(tcfg.output_format, "pcm_16000") == 0);
+    assert(std::strcmp(tcfg.language_code, "ru-RU") == 0);
+
+    // Mock transport that inspects the outgoing Speechify request and streams 5 bytes (2.5 frames -> 4 delivered + 1 tail).
+    struct MockState {
+        bool saw_auth = false;
+        bool saw_url = false;
+        bool saw_body = false;
+    } mock{};
+
+    cph_transport_t tr{};
+    tr.ctx = &mock;
+    tr.post = [](void *ctx, const cph_http_request_t *req, cph_http_response_t *resp) -> cph_transport_err_t {
+        auto *m = static_cast<MockState *>(ctx);
+        m->saw_url = (std::strcmp(req->url, "https://api.speechify.ai/v1/audio/stream") == 0);
+        for (std::size_t i = 0u; i < req->header_count; ++i) {
+            if (std::strcmp(req->headers[i].name, "Authorization") == 0 &&
+                std::strcmp(req->headers[i].value, "Bearer sp-test-secret-key-987654") == 0) {
+                m->saw_auth = true;
+            }
+        }
+        const std::string_view body{req->body, req->body_len};
+        m->saw_body =
+            (body.find("\"input\":\"Привет!\"") != std::string_view::npos) &&
+            (body.find("\"voice_id\":\"geffen_32\"") != std::string_view::npos) &&
+            (body.find("\"model\":\"simba-3.5\"") != std::string_view::npos) &&
+            (body.find("\"output_format\":\"pcm_16000\"") != std::string_view::npos) &&
+            (body.find("\"language\":\"ru-RU\"") != std::string_view::npos) &&
+            (body.find("voice_settings") == std::string_view::npos) &&
+            (body.find("model_id") == std::string_view::npos);
+
+        resp->http_status = 200;
+        const std::array<uint8_t, 3> c1{0x11, 0x22, 0x33};
+        const std::array<uint8_t, 2> c2{0x44, 0x55};
+        (void)resp->on_chunk(resp->chunk_user, reinterpret_cast<const char *>(c1.data()), c1.size());
+        (void)resp->on_chunk(resp->chunk_user, reinterpret_cast<const char *>(c2.data()), c2.size());
+        return CPH_TR_OK;
+    };
+
+    cph_clock_t clk{};
+    clk.now_ms = [](void *) -> uint32_t { return 100u; };
+
+    static cph_tts_t tts{};
+    assert(cph_tts_init(&tts, &cph_tts_speechify, &tcfg, tr, clk, 15000u) == CPH_OK);
+
+    std::array<uint8_t, 64> ring_mem{};
+    cp::voice::PcmRingBuffer spk_ring{ring_mem};
+    cph_audio_sink_t sink{};
+    cph_audio_sink_init(&sink, [](void *u, const uint8_t *pcm, std::size_t len) -> bool {
+        return static_cast<cp::voice::PcmRingBuffer *>(u)->write_exact({pcm, len});
+    }, &spk_ring);
+
+    cph_tts_result_t res{};
+    const char phrase[] = "Привет!";
+    assert(cph_tts_speak(&tts, phrase, std::strlen(phrase), &sink, &res) == CPH_OK);
+    assert(res.outcome == CPH_OUT_OK);
+    assert(mock.saw_url && mock.saw_auth && mock.saw_body);
+    assert(res.audio_bytes == 4u && res.dropped_tail);
+    assert(spk_ring.available() == 4u);
+}
+
 } // namespace
 
 int main() {
@@ -244,6 +320,7 @@ int main() {
     test_robot_bridge();
     test_sfx_synth();
     test_voice_config_deepseek();
-    std::printf("ALL p4_voice C++20 core tests PASSED (5/5)\n");
+    test_speechify_tts_adapter();
+    std::printf("ALL p4_voice C++20 core tests PASSED (6/6)\n");
     return 0;
 }

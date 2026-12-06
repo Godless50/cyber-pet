@@ -54,7 +54,6 @@ private:
     bool has_stt_ = false;
     bool has_tts_ = false;
     bool use_live_stt_ = false;
-    bool use_tts_ws_ = false;
     uint32_t turn_deadline_ms_ = 30000u;
 };
 

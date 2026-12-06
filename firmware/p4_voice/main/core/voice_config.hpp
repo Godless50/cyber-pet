@@ -12,7 +12,6 @@
 #include "cph_stt.h"
 #include "cph_stt_stream.h"
 #include "cph_tts.h"
-#include "cph_tts_ws.h"
 
 namespace cp::voice {
 
@@ -97,9 +96,13 @@ struct VoiceSecrets {
     SecretString<128> anthropic_base_url;
     SecretString<64>  anthropic_model;
 
+    SecretString<128> stt_base_url;
     SecretString<128> deepgram_api_key;
-    SecretString<128> elevenlabs_api_key;
-    SecretString<64>  elevenlabs_voice_id;
+
+    SecretString<128> speechify_api_key;
+    SecretString<64>  speechify_voice_id;
+    SecretString<32>  speechify_model;
+    SecretString<16>  speechify_language;
 
     SecretString<64>  wifi_ssid;
     SecretString<64>  wifi_password;
@@ -110,7 +113,6 @@ struct VoiceSecrets {
     uint32_t turn_deadline_ms = 30000u;
     bool stream_llm = true;
     bool live_stt_ws = true;
-    bool tts_ws = true;
     bool enable_anthropic_fallback = false;
 };
 
@@ -153,6 +155,18 @@ struct VoiceSecrets {
     }
 
     return count;
+}
+
+
+/* Builds cph_tts_cfg_t for Speechify POST /v1/audio/stream (simba-3.5, pcm_16000). */
+inline void build_speechify_tts_cfg(const VoiceSecrets &s, cph_tts_cfg_t &out) noexcept {
+    cph_tts_speechify_cfg_defaults(&out);
+    out.api_key = s.speechify_api_key.c_str();
+    out.voice_id = s.speechify_voice_id.c_str();
+    out.models[0] = s.speechify_model.empty() ? "simba-3.5" : s.speechify_model.c_str();
+    out.model_count = 1u;
+    out.language_code = s.speechify_language.empty() ? "ru-RU" : s.speechify_language.c_str();
+    out.output_format = "pcm_16000";
 }
 
 } // namespace cp::voice

@@ -5,7 +5,7 @@
 Использует переносимые C99-компоненты ядра (`cp_proto`, `cp_harness`, `cp_harness_esp`), обёрнутые в C++20-подсистемы без исключений и RTTI (`-std=gnu++20 -fno-exceptions -fno-rtti`):
 
 - **LLM по умолчанию:** DeepSeek (`deepseek-flash` через `cph_adapter_openai_compat`, `https://api.deepseek.com/chat/completions`, `response_format=json_object`, потоковый SSE). Опционально включается резерв Claude Haiku 5.5.
-- **Речь (ADR-019):** Deepgram STT (live WebSocket + REST fallback) и ElevenLabs TTS (WebSocket stream-input + HTTP fallback) с очередью 64 КБ в PSRAM и обратным давлением (`space`/`wait`).
+- **Речь (ADR-019):** Deepgram STT (live WebSocket + REST fallback) и Speechify TTS (`simba-3.5`, `POST /v1/audio/stream`, `pcm_16000`, `ru-RU`) с очередью 64 КБ в PSRAM и обратным давлением (`space`/`wait`).
 - **Аудио JC-ESP32P4-M3:** кодек ES8311 (I2C 0x18, I2S0 16 кГц моно PCM16) + усилитель NS4150 (`PA_CTRL=GPIO53`), детерминированный VAD и процедурный синтезатор мгновенных локальных SFX (`SfxSynth`, ADR-020).
 - **Связь с телом (S3) и глазами (P4 №1):** `S3Link` по UART1/UART2 921600 бод (`cp_proto`), heartbeat каждые 100 мс, приём телеметрии S3; при потере/устаревании телеметрии (>1 с) автоматически выставляется `motion_inhibited = true`.
 - **Безопасность ключей:** ключи **не зашиваются в git**. Хранятся в разделе NVS (`cp_secrets`) и затираются в RAM через `secure_zero` при уничтожении.
@@ -39,12 +39,12 @@ cyberpet> status
 cyberpet> ask Привет! Кто ты такой?
 ```
 
-Для полного голосового конвейера (STT + TTS) добавьте ключи Deepgram и ElevenLabs:
+Для полного голосового конвейера (STT + TTS) добавьте ключи Speechify (`SPEECHIFY_API_KEY`) и STT:
 
 ```text
-cyberpet> set-key deepgram <DEEPGRAM_API_KEY>
-cyberpet> set-key elevenlabs <ELEVENLABS_API_KEY>
-cyberpet> set-key voice_id <ELEVENLABS_VOICE_ID>
+cyberpet> set-key speechify <SPEECHIFY_API_KEY>
+cyberpet> set-key voice_id <SPEECHIFY_VOICE_ID>
+cyberpet> set-key stt_url <LOCAL_STT_OR_DEEPGRAM_URL>
 cyberpet> reboot
 ```
 

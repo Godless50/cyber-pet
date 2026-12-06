@@ -55,6 +55,7 @@ typedef struct {
 } cph_tts_cfg_t;
 
 void cph_tts_cfg_defaults(cph_tts_cfg_t *cfg);
+void cph_tts_speechify_cfg_defaults(cph_tts_cfg_t *cfg);
 
 typedef struct {
     const char *id;
@@ -66,6 +67,7 @@ typedef struct {
 } cph_tts_adapter_t;
 
 extern const cph_tts_adapter_t cph_tts_elevenlabs;
+extern const cph_tts_adapter_t cph_tts_speechify;
 const cph_tts_adapter_t *cph_tts_adapter_find(const char *id);
 
 typedef struct {

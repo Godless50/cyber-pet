@@ -28,13 +28,10 @@ struct DialogRunner::State {
     cph_esp_transport_t transport{};     // LLM + STT REST
     cph_esp_transport_t tts_transport{}; // TTS HTTP (second socket during LLM SSE)
     cph_esp_stream_t stt_stream{};       // Deepgram live WebSocket
-    cph_esp_stream_t tts_stream{};       // ElevenLabs stream-input WebSocket
     cph_stt_t stt{};
     cph_tts_t tts{};
     cph_stt_stream_t live{};
     cph_stt_stream_cfg_t live_cfg{};
-    cph_tts_ws_t tts_ws{};
-    cph_tts_ws_cfg_t tts_ws_cfg{};
     cph_stream_state_t stream_state{};
     cph_dialog_result_t turn{};
     cph_result_t text_res{};
@@ -60,7 +57,6 @@ esp_err_t DialogRunner::init(const VoiceSecrets &secrets, WifiManager &wifi, S3L
     audio_ = audio;
     turn_deadline_ms_ = secrets.turn_deadline_ms;
     use_live_stt_ = secrets.live_stt_ws;
-    use_tts_ws_ = secrets.tts_ws;
 
     state_ = static_cast<State *>(psram_alloc(sizeof(State)));
     if (state_ == nullptr) {
@@ -83,7 +79,6 @@ esp_err_t DialogRunner::init(const VoiceSecrets &secrets, WifiManager &wifi, S3L
         return ESP_FAIL;
     }
     cph_esp_stream_init(&state_->stt_stream);
-    cph_esp_stream_init(&state_->tts_stream);
 
     cph_harness_config_t hc{};
     cph_harness_config_defaults(&hc);
@@ -109,9 +104,15 @@ esp_err_t DialogRunner::init(const VoiceSecrets &secrets, WifiManager &wifi, S3L
         return ESP_FAIL;
     }
 
-    if (!secrets.deepgram_api_key.empty()) {
+    if (!secrets.deepgram_api_key.empty() || !secrets.stt_base_url.empty()) {
         cph_stt_cfg_t sc{};
         cph_stt_cfg_defaults(&sc);
+        if (!secrets.stt_base_url.empty()) {
+            sc.base_url = secrets.stt_base_url.c_str();
+            if (std::strncmp(sc.base_url, "http://", 7) == 0) {
+                sc.allow_http = true;
+            }
+        }
         sc.api_key = secrets.deepgram_api_key.c_str();
         st = cph_stt_init(&state_->stt, &cph_stt_deepgram, &sc, hc.transport, hc.clock, 7000u);
         if (st == CPH_OK) {
@@ -121,17 +122,12 @@ esp_err_t DialogRunner::init(const VoiceSecrets &secrets, WifiManager &wifi, S3L
         }
     }
 
-    if (!secrets.elevenlabs_api_key.empty() && !secrets.elevenlabs_voice_id.empty()) {
+    if (!secrets.speechify_api_key.empty() && !secrets.speechify_voice_id.empty()) {
         cph_tts_cfg_t ttc{};
-        cph_tts_cfg_defaults(&ttc);
-        ttc.api_key = secrets.elevenlabs_api_key.c_str();
-        ttc.voice_id = secrets.elevenlabs_voice_id.c_str();
-        st = cph_tts_init(&state_->tts, &cph_tts_elevenlabs, &ttc,
+        build_speechify_tts_cfg(secrets, ttc);
+        st = cph_tts_init(&state_->tts, &cph_tts_speechify, &ttc,
                           cph_esp_transport_iface(&state_->tts_transport), hc.clock, 20000u);
         if (st == CPH_OK) {
-            cph_tts_ws_cfg_defaults(&state_->tts_ws_cfg);
-            state_->tts_ws_cfg.api_key = secrets.elevenlabs_api_key.c_str();
-            state_->tts_ws_cfg.voice_id = secrets.elevenlabs_voice_id.c_str();
             has_tts_ = true;
         }
     }
@@ -139,15 +135,15 @@ esp_err_t DialogRunner::init(const VoiceSecrets &secrets, WifiManager &wifi, S3L
     ESP_LOGI(kTag, "Harness ready: primary=%s (%s), providers=%u, stt=%s, tts=%s, workspace=%u B",
              state_->providers[0].cfg.name, state_->providers[0].cfg.model,
              static_cast<unsigned>(prov_count),
-             has_stt_ ? "Deepgram" : "OFF",
-             has_tts_ ? "ElevenLabs" : "OFF",
+             has_stt_ ? "ON" : "OFF",
+             has_tts_ ? "Speechify" : "OFF",
              static_cast<unsigned>(ws_size));
     return ESP_OK;
 }
 
 esp_err_t DialogRunner::start_voice_loop() noexcept {
     if (state_ == nullptr || audio_ == nullptr || !has_stt_ || !has_tts_) {
-        ESP_LOGW(kTag, "Voice loop inactive (requires AudioHal + Deepgram + ElevenLabs keys); USB `ask` is ready");
+        ESP_LOGW(kTag, "Voice loop inactive (requires AudioHal + STT + Speechify keys); USB `ask` is ready");
         return ESP_OK;
     }
     if (xTaskCreate(&DialogRunner::voice_task, "cp_turn", kTurnTaskStackBytes, this, 5, &task_) != pdPASS) {
@@ -265,12 +261,7 @@ void DialogRunner::run_voice_loop() noexcept {
             dlg.rng = cph_esp_rng();
             dlg.live = &state_->live;
         }
-        if (use_tts_ws_) {
-            dlg.tts_ws_cfg = &state_->tts_ws_cfg;
-            dlg.tts_ws_stream = cph_esp_stream_iface(&state_->tts_stream);
-            dlg.tts_ws = &state_->tts_ws;
-            dlg.tts_ws_preopen = true;
-        }
+
 
         cph_live_audio_t mic{};
         cph_live_audio_init(&mic, &DialogRunner::mic_read_trampoline, audio_);
