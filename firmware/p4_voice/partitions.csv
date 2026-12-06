@@ -1,0 +1,8 @@
+# CyberPet ESP32-P4 #2 partition table (16 MB Flash)
+# Name,      Type, SubType, Offset,   Size,     Flags
+nvs,         data, nvs,     0x9000,   0x10000,
+nvs_keys,    data, nvs_keys,0x19000,  0x1000,   encrypted
+phy_init,    data, phy,     0x1A000,  0x1000,
+factory,     app,  factory, 0x20000,  0x400000,
+sfx_storage, data, spiffs,  0x420000, 0x200000,
+profiles,    data, spiffs,  0x620000, 0x100000,
